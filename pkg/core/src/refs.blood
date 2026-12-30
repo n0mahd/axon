@@ -15,21 +15,38 @@ pub struct GuardedRef {
 /// Result of verifying a GuardedRef against the live snapshot before executing an action.
 pub enum RefCheck {
     Valid { node_idx: u32, cx: i32, cy: i32 }
+    StaleGen { handle: str, expected_gen: u32, live_gen: u32 }
     StaleMissing { handle: str, expected_name: str }
     StaleShifted { handle: str, expected_name: str, actual_name: str, actual_row: str }
     Occluded { handle: str, blocker_handle: str, blocker_name: str }
     Disabled { handle: str, name: str }
 }
 
+/// Resolve an agent focus ref string (e.g., "@b1", "@l1", or "l1") to a node index, or `NONE_IDX`.
+pub fn resolve_focus_ref(snap: Snapshot, ref_str: str) -> u32 {
+    let trimmed = ref_str.trim()
+    if trimmed.is_empty() {
+        return NONE_IDX
+    }
+    let idx = snap.find_by_ref(trimmed)
+    if idx != NONE_IDX {
+        return idx
+    }
+    if !trimmed.starts_with("@") {
+        return snap.find_by_ref("@${trimmed}")
+    }
+    NONE_IDX
+}
+
 /// Snapshot a GuardedRef from a finalized Snapshot by its handle (e.g., "@b2").
 pub fn resolve_ref(snap: Snapshot, handle: str) -> Option<GuardedRef> {
-    let idx = snap.find_by_ref(handle)
+    let idx = resolve_focus_ref(snap, handle)
     if idx == NONE_IDX {
         return .None
     }
     let i = idx.to_u64()
     .Some(GuardedRef {
-        handle: handle.clone(),
+        handle: snap.ref_handles[i].clone(),
         gen: snap.gen,
         backend_id: snap.backend_ids[i],
         fingerprint: snap.fingerprints[i],
@@ -40,8 +57,16 @@ pub fn resolve_ref(snap: Snapshot, handle: str) -> Option<GuardedRef> {
 }
 
 /// Verify a GuardedRef against the current live Snapshot before clicking/filling.
-/// Prevents acting on deleted nodes, shifted list rows, disabled controls, or occluded targets.
+/// Prevents acting on reset generations, deleted nodes, shifted list rows, disabled controls, or occluded targets.
 pub fn verify_ref(target: GuardedRef, live: Snapshot, force: bool) -> RefCheck {
+    if live.gen < target.gen {
+        return .StaleGen {
+            handle: target.handle.clone(),
+            expected_gen: target.gen,
+            live_gen: live.gen,
+        }
+    }
+
     let idx = live.find_by_backend_id(target.backend_id)
     if idx == NONE_IDX {
         return .StaleMissing {
@@ -63,8 +88,19 @@ pub fn verify_ref(target: GuardedRef, live: Snapshot, force: bool) -> RefCheck {
     let fl = live.flags[i]
     if !force && (fl & FLAG_OCCLUDED) != 0u16 {
         let b_idx = live.blocker_idx[i]
-        let b_handle = if b_idx != NONE_IDX { live.ref_handles[b_idx.to_u64()].clone() } else { "unknown" }
-        let b_name = if b_idx != NONE_IDX { live.name_of(b_idx) } else { "overlay" }
+        let has_blocker = b_idx != NONE_IDX && b_idx.to_u64() < live.node_count()
+        let b_handle = if has_blocker {
+            let h = live.ref_handles[b_idx.to_u64()]
+            if !h.is_empty() { h.clone() } else { role_tag(live.roles[b_idx.to_u64()]) }
+        } else {
+            "unknown"
+        }
+        let b_name = if has_blocker {
+            let nm = live.name_of(b_idx)
+            if !nm.is_empty() { nm } else { "overlay" }
+        } else {
+            "overlay"
+        }
         return .Occluded {
             handle: target.handle.clone(),
             blocker_handle: b_handle,
@@ -91,10 +127,17 @@ pub fn verify_ref(target: GuardedRef, live: Snapshot, force: bool) -> RefCheck {
 pub fn format_ref_error(chk: RefCheck) -> str {
     match chk {
         .Valid { .. } => "ok",
+        .StaleGen { handle, expected_gen, live_gen } =>
+            "err stale_gen ${handle} from gen:${expected_gen} is invalid for live gen:${live_gen} (take fresh snap)",
         .StaleMissing { handle, expected_name } =>
-            "err stale_ref ${handle} \"${expected_name}\" no longer exists (take fresh snap)",
-        .StaleShifted { handle, expected_name, actual_name, actual_row } =>
-            "err stale_shifted ${handle} expected \"${expected_name}\" but node is now \"${actual_name}\" (row \"${actual_row}\")",
+            "err stale_gone ${handle} \"${expected_name}\" no longer exists (take fresh snap)",
+        .StaleShifted { handle, expected_name, actual_name, actual_row } => {
+            if actual_row.is_empty() {
+                "err stale_shifted ${handle} expected \"${expected_name}\" but node is now \"${actual_name}\""
+            } else {
+                "err stale_shifted ${handle} expected \"${expected_name}\" but node is now \"${actual_name}\" (row \"${actual_row}\")"
+            }
+        }
         .Occluded { handle, blocker_handle, blocker_name } =>
             "err occluded ${handle} blocked by ${blocker_handle} \"${blocker_name}\" (dismiss ${blocker_handle} or pass --force)",
         .Disabled { handle, name } =>

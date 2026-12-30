@@ -68,6 +68,182 @@ pub struct DriverError {
     pub detail: str
 }
 
+@derive(Show)
+pub struct IpcPayloadError {
+    pub reason: str
+}
+
+/// Shared IPC payload for `OP_SNAP`.
+/// Line-delimited and backwards-compatible with 3-line payloads (`target\nbudget\ncollapse`).
+pub struct SnapReq {
+    pub target_id: str
+    pub budget_tokens: u64
+    pub collapse_nav: bool
+    pub focus_ref: str
+    pub range: RangeSlice
+}
+
+pub fn SnapReq.encode(r: SnapReq) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str(r.target_id)
+    out.push_byte('\n')
+    out.push_u64(r.budget_tokens)
+    out.push_byte('\n')
+    out.push_str(if r.collapse_nav { "1" } else { "0" })
+    if !r.focus_ref.is_empty() || r.range.has_range {
+        out.push_byte('\n')
+        out.push_str(r.focus_ref)
+        if r.range.has_range {
+            out.push_str("\n${r.range.start}:${r.range.end}")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn SnapReq.decode(payload: str) -> SnapReq fails { IpcPayloadError } {
+    let lines = payload.split("\n")
+    let target_id = if lines.len() >= 1 { lines[0].trim() } else { "" }
+    if target_id.is_empty() {
+        fail IpcPayloadError { reason: "snap request missing target_id" }
+    }
+    let budget_tokens: u64 = 800
+    if lines.len() >= 2 && !lines[1].trim().is_empty() {
+        budget_tokens = std.num.parse_u64(lines[1].trim()) catch {
+            _ => fail IpcPayloadError { reason: "invalid snap budget_tokens" }
+        }
+    }
+    let collapse_nav = lines.len() >= 3 && lines[2].trim() == "1"
+    let focus_ref = if lines.len() >= 4 { lines[3].trim() } else { "" }
+    let range = RangeSlice.none()
+    if lines.len() >= 5 && !lines[4].trim().is_empty() {
+        range = parse_range(lines[4].trim()) catch {
+            e => fail IpcPayloadError { reason: "invalid snap range: ${e.reason}" }
+        }
+    }
+    SnapReq {
+        target_id,
+        budget_tokens,
+        collapse_nav,
+        focus_ref,
+        range,
+    }
+}
+
+/// Shared IPC payload for `OP_DO` (`target_id\nstep1\nstep2...`).
+pub struct DoReq {
+    pub target_id: str
+    pub steps: Vec<str>
+}
+
+pub fn DoReq.encode(r: DoReq) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str(r.target_id)
+    for i in 0..r.steps.len() {
+        out.push_byte('\n')
+        out.push_str(r.steps[i])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn DoReq.decode(payload: str) -> DoReq fails { IpcPayloadError } {
+    let lines = payload.split("\n")
+    if lines.len() < 2 {
+        fail IpcPayloadError { reason: "do request requires target_id and at least one step" }
+    }
+    let target_id = lines[0].trim()
+    if target_id.is_empty() {
+        fail IpcPayloadError { reason: "do request missing target_id" }
+    }
+    let steps: Vec<str> = []
+    for i in 1..lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() {
+            steps.push(move ln)
+        }
+    }
+    if steps.is_empty() {
+        fail IpcPayloadError { reason: "do request has no non-empty steps" }
+    }
+    DoReq { target_id, steps }
+}
+
+/// Shared IPC payload for `OP_SHOT` (`target_id\nfocus_ref\nout_path\nfull_page`).
+pub struct ShotReq {
+    pub target_id: str
+    pub focus_ref: str
+    pub out_path: str
+    pub full_page: bool
+}
+
+pub fn ShotReq.encode(r: ShotReq) -> str {
+    let fp = if r.full_page { "1" } else { "0" }
+    "${r.target_id}\n${r.focus_ref}\n${r.out_path}\n${fp}"
+}
+
+pub fn ShotReq.decode(payload: str) -> ShotReq fails { IpcPayloadError } {
+    let lines = payload.split("\n")
+    let target_id = if lines.len() >= 1 { lines[0].trim() } else { "" }
+    if target_id.is_empty() {
+        fail IpcPayloadError { reason: "shot request missing target_id" }
+    }
+    let focus_ref = if lines.len() >= 2 { lines[1].trim() } else { "" }
+    let out_path = if lines.len() >= 3 { lines[2].trim() } else { "" }
+    let full_page = lines.len() >= 4 && lines[3].trim() == "1"
+    ShotReq { target_id, focus_ref, out_path, full_page }
+}
+
+/// Shared IPC payload for `OP_EVAL` (`target_id\n<verbatim js expression>`).
+pub struct EvalReq {
+    pub target_id: str
+    pub expression: str
+}
+
+pub fn EvalReq.encode(r: EvalReq) -> str {
+    "${r.target_id}\n${r.expression}"
+}
+
+pub fn EvalReq.decode(payload: str) -> EvalReq fails { IpcPayloadError } {
+    let nl = payload.find("\n") catch {
+        _ => fail IpcPayloadError { reason: "eval request requires target_id and expression" }
+    }
+    let target_id = payload[0..nl].trim()
+    if target_id.is_empty() {
+        fail IpcPayloadError { reason: "eval request missing target_id" }
+    }
+    let expression = payload[(nl + 1)..payload.len()].clone()
+    if expression.trim().is_empty() {
+        fail IpcPayloadError { reason: "eval request missing expression" }
+    }
+    EvalReq { target_id, expression }
+}
+
+/// Shared IPC payload for `OP_WATCH` (`target_id\ntimeout_ms\nfilter`).
+pub struct WatchReq {
+    pub target_id: str
+    pub timeout_ms: u64
+    pub filter: str
+}
+
+pub fn WatchReq.encode(r: WatchReq) -> str {
+    "${r.target_id}\n${r.timeout_ms}\n${r.filter}"
+}
+
+pub fn WatchReq.decode(payload: str) -> WatchReq fails { IpcPayloadError } {
+    let lines = payload.split("\n")
+    let target_id = if lines.len() >= 1 { lines[0].trim() } else { "" }
+    if target_id.is_empty() {
+        fail IpcPayloadError { reason: "watch request missing target_id" }
+    }
+    let timeout_ms: u64 = 5000
+    if lines.len() >= 2 && !lines[1].trim().is_empty() {
+        timeout_ms = std.num.parse_u64(lines[1].trim()) catch {
+            _ => fail IpcPayloadError { reason: "invalid watch timeout_ms" }
+        }
+    }
+    let filter = if lines.len() >= 3 { lines[2].trim() } else { "" }
+    WatchReq { target_id, timeout_ms, filter }
+}
+
 /// Unified Driver service effect: implemented by pkg/cdp (Phase 1),
 /// pkg/native (Phase 2: macOS AX / Linux AT-SPI2), and FakeDriver (deterministic tests).
 pub service Driver {
@@ -75,4 +251,11 @@ pub service Driver {
     fn capture_snapshot(target_id: str, next_gen: u32) -> Snapshot fails { DriverError }
     fn run_step(target_id: str, step: Step, snap: Snapshot) -> () fails { DriverError }
     fn drain_telemetry(target_id: str) -> Vec<TelemetryEvent> fails { DriverError }
+}
+
+/// Additive Driver extension hooks for screenshot capture, JS evaluation, and event watching.
+pub service DriverExt {
+    fn capture_screenshot(target_id: str, focus_ref: str, full_page: bool) -> Vec<u8> fails { DriverError }
+    fn eval_js(target_id: str, expression: str) -> str fails { DriverError }
+    fn poll_events(target_id: str, timeout_ms: u64, filter: str) -> Vec<TelemetryEvent> fails { DriverError }
 }

@@ -105,6 +105,10 @@ pub fn SettleState.step(mut s: SettleState, ev: SettleEvent) -> SettleVerdict {
         .PredicateHit { .. } => return .PredicateMatched,
     }
 
+    if s.open_dialogs > 0u32 {
+        return .DialogOpened
+    }
+
     let elapsed = if now_ns >= s.start_ns { now_ns - s.start_ns } else { 0u64 }
     if elapsed >= s.config.timeout_ns {
         return .TimedOut
@@ -124,4 +128,19 @@ pub fn SettleState.step(mut s: SettleState, ev: SettleEvent) -> SettleVerdict {
         }
     }
     .Waiting
+}
+
+/// Compute the next monotonic deadline (ns) at which the settle loop should wake up,
+/// bounded by `start_ns + config.timeout_ns`.
+pub fn SettleState.next_deadline_ns(s: SettleState) -> u64 {
+    let hard_cap = s.start_ns + s.config.timeout_ns
+    if !s.saw_reaction {
+        let react_cap = s.start_ns + s.config.reaction_window_ns
+        return if react_cap < hard_cap { react_cap } else { hard_cap }
+    }
+    if s.pending_navs == 0u32 && s.inflight_fetches == 0u32 {
+        let quiet_cap = s.last_activity_ns + s.config.quiet_window_ns
+        return if quiet_cap < hard_cap { quiet_cap } else { hard_cap }
+    }
+    hard_cap
 }

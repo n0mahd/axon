@@ -20,6 +20,68 @@ pub fn FormatOptions.defaults() -> FormatOptions {
     }
 }
 
+/// Optional half-open item slice `[start..end)` for `--range start:end` list pagination.
+@derive(Copy, Eq)
+pub struct RangeSlice {
+    pub has_range: bool
+    pub start: u32
+    pub end: u32
+}
+
+pub fn RangeSlice.none() -> RangeSlice {
+    RangeSlice { has_range: false, start: 0u32, end: 0u32 }
+}
+
+pub fn RangeSlice.of(start: u32, end: u32) -> RangeSlice {
+    RangeSlice { has_range: true, start, end }
+}
+
+@derive(Show)
+pub struct ParseRangeError {
+    pub raw: str
+    pub reason: str
+}
+
+/// Parse a `--range` specification in either `start:end` or `start..end` form (e.g., `10:30` or `10..30`).
+pub fn parse_range(raw: str) -> RangeSlice fails { ParseRangeError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail ParseRangeError { raw: raw.clone(), reason: "empty range" }
+    }
+
+    let sep_pos: u64 = 0
+    let sep_len: u64 = 0
+    if (try trimmed.find("..")) is .Ok(pos) {
+        sep_pos = pos
+        sep_len = 2
+    } else if (try trimmed.find(":")) is .Ok(pos) {
+        sep_pos = pos
+        sep_len = 1
+    } else {
+        fail ParseRangeError { raw: raw.clone(), reason: "expected start:end or start..end" }
+    }
+
+    let left = trimmed[0..sep_pos].trim()
+    let right = trimmed[(sep_pos + sep_len)..trimmed.len()].trim()
+    if left.is_empty() || right.is_empty() {
+        fail ParseRangeError { raw: raw.clone(), reason: "range requires both start and end" }
+    }
+
+    let start_u64 = std.num.parse_u64(left) catch {
+        _ => fail ParseRangeError { raw: raw.clone(), reason: "invalid range start" }
+    }
+    let end_u64 = std.num.parse_u64(right) catch {
+        _ => fail ParseRangeError { raw: raw.clone(), reason: "invalid range end" }
+    }
+    if end_u64 < start_u64 {
+        fail ParseRangeError { raw: raw.clone(), reason: "range end must be >= start" }
+    }
+    if start_u64 > 0xFFFF_FFFFu64 || end_u64 > 0xFFFF_FFFFu64 {
+        fail ParseRangeError { raw: raw.clone(), reason: "range bounds exceed u32" }
+    }
+    RangeSlice.of(start_u64.to_u32(), end_u64.to_u32())
+}
+
 /// Assign signal priority 0 (highest) .. 4 (lowest) in one linear pass over SoA arrays.
 fn node_priority(snap: Snapshot, idx: u32, focus_node: u32) -> u8 {
     let i = idx.to_u64()
@@ -51,8 +113,88 @@ fn estimate_node_tokens(snap: Snapshot, idx: u32) -> u64 {
     if tok == 0 { 1 } else { tok }
 }
 
+priv fn mark_subtree_mask(snap: Snapshot, root: u32, mut mask: Vec<bool>) {
+    let stack: Vec<u32> = []
+    stack.push(root)
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? NONE_IDX
+        if cur == NONE_IDX { continue }
+        let ci = cur.to_u64()
+        if ci >= mask.len() { continue }
+        mask[ci] = true
+        let ch = snap.first_child[ci]
+        while ch != NONE_IDX {
+            stack.push(ch)
+            ch = snap.next_sibling[ch.to_u64()]
+        }
+    }
+}
+
+priv fn unmark_subtree_mask(snap: Snapshot, root: u32, mut mask: Vec<bool>) {
+    let stack: Vec<u32> = []
+    stack.push(root)
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? NONE_IDX
+        if cur == NONE_IDX { continue }
+        let ci = cur.to_u64()
+        if ci >= mask.len() { continue }
+        mask[ci] = false
+        let ch = snap.first_child[ci]
+        while ch != NONE_IDX {
+            stack.push(ch)
+            ch = snap.next_sibling[ch.to_u64()]
+        }
+    }
+}
+
+priv fn append_focus_breadcrumb(snap: Snapshot, focus_node: u32, mut out: std.bytes.Bytes) {
+    let chain: Vec<u32> = []
+    let cur = focus_node
+    while cur != NONE_IDX && cur.to_u64() < snap.node_count() {
+        let ci = cur.to_u64()
+        let role = snap.roles[ci]
+        let name = snap.name_of(cur)
+        let handle = snap.ref_handles[ci]
+        let skip = role == ROLE_ROOT || (role == ROLE_GENERIC && name.is_empty() && handle.is_empty())
+        if !skip || cur == focus_node {
+            chain.push(cur)
+        }
+        cur = snap.parents[ci]
+    }
+    if chain.is_empty() {
+        return
+    }
+    out.push_str("focus: ")
+    let k = chain.len()
+    let first = true
+    while k > 0 {
+        k -= 1
+        let idx = chain[k]
+        let ci = idx.to_u64()
+        if !first {
+            out.push_str(" > ")
+        }
+        first = false
+        out.push_str(role_tag(snap.roles[ci]))
+        let handle = snap.ref_handles[ci]
+        if !handle.is_empty() {
+            out.push_str(" ${handle}")
+        }
+        let name = snap.name_of(idx)
+        if !name.is_empty() {
+            out.push_str(" \"${name}\"")
+        }
+    }
+    out.push_byte('\n')
+}
+
 /// Render a Snapshot into the compact indented agent outline within `opts.budget_tokens`.
 pub fn format_snapshot(snap: Snapshot, options: FormatOptions) -> str {
+    format_snapshot_with_range(snap, options, RangeSlice.none())
+}
+
+/// Render a Snapshot into the compact indented agent outline with optional `--range` list slicing.
+pub fn format_snapshot_with_range(snap: Snapshot, options: FormatOptions, range: RangeSlice) -> str {
     let out = std.bytes.Bytes.with_capacity(2048)
     out.push_str(
         "@${snap.target_id} \"${snap.title}\" ${snap.url} [${snap.viewport_w}x${snap.viewport_h} scroll ${snap.scroll_y}/${snap.scroll_max} gen:${snap.gen}]\n"
@@ -63,14 +205,52 @@ pub fn format_snapshot(snap: Snapshot, options: FormatOptions) -> str {
         return out.to_str() ?? ""
     }
 
+    let has_focus = options.focus_node != NONE_IDX && options.focus_node.to_u64() < n
+    let start_root = if has_focus { options.focus_node } else { 0u32 }
+    if has_focus {
+        append_focus_breadcrumb(snap, start_root, mut out)
+    }
+
+    // 0. Build scope mask: when focused, only budget nodes inside `start_root`;
+    //    when `--range` is active, exclude out-of-range ROLE_LIST subtrees from budget.
+    let in_scope: Vec<bool> = if has_focus {
+        let m = Vec.filled(n, false)
+        mark_subtree_mask(snap, start_root, mut m)
+        m
+    } else {
+        Vec.filled(n, true)
+    }
+
+    if range.has_range {
+        let r_start = range.start.to_u64()
+        let r_end = range.end.to_u64()
+        for i in 0..n {
+            if !in_scope[i] || snap.roles[i] != ROLE_LIST {
+                continue
+            }
+            let ch = snap.first_child[i]
+            let pos: u64 = 0
+            while ch != NONE_IDX {
+                if pos < r_start || pos >= r_end {
+                    unmark_subtree_mask(snap, ch, mut in_scope)
+                }
+                pos += 1
+                ch = snap.next_sibling[ch.to_u64()]
+            }
+        }
+    }
+
     // 1. Priority-tier selection up to budget_tokens.
     let included: Vec<bool> = Vec.filled(n, false)
-    included[0] = true
+    included[start_root.to_u64()] = true
     let used_tokens: u64 = 16
+    if has_focus {
+        used_tokens += estimate_node_tokens(snap, start_root)
+    }
 
     for prio in 0u8..=4u8 {
-        for i in 1..n {
-            if included[i] {
+        for i in 0..n {
+            if included[i] || !in_scope[i] {
                 continue
             }
             let fl = snap.flags[i]
@@ -85,9 +265,9 @@ pub fn format_snapshot(snap: Snapshot, options: FormatOptions) -> str {
             if used_tokens + cost <= options.budget_tokens {
                 included[i] = true
                 used_tokens += cost
-                // Ensure ancestor chain is included so indentation stays coherent.
+                // Ensure ancestor chain up to start_root is included so indentation stays coherent.
                 let anc = snap.parents[i]
-                while anc != NONE_IDX && !included[anc.to_u64()] {
+                while anc != NONE_IDX && in_scope[anc.to_u64()] && !included[anc.to_u64()] {
                     included[anc.to_u64()] = true
                     anc = snap.parents[anc.to_u64()]
                 }
@@ -95,13 +275,8 @@ pub fn format_snapshot(snap: Snapshot, options: FormatOptions) -> str {
         }
     }
 
-    // 2. Emit selected nodes in document order with list folding and optional nav collapse.
-    let start_root = if options.focus_node != NONE_IDX && options.focus_node.to_u64() < n {
-        options.focus_node
-    } else {
-        0u32
-    }
-    emit_node(snap, start_root, 0, included, options, mut out)
+    // 2. Emit selected nodes in document order with list folding/pagination and optional nav collapse.
+    emit_node(snap, start_root, 0, included, options, range, mut out)
     out.to_str() ?? ""
 }
 
@@ -134,6 +309,7 @@ priv fn emit_node(
     depth: u64,
     included: Vec<bool>,
     options: FormatOptions,
+    range: RangeSlice,
     mut out: std.bytes.Bytes,
 ) {
     let i = idx.to_u64()
@@ -148,6 +324,19 @@ priv fn emit_node(
     // Skip printing transparent wrapper nodes (ROOT / unnamed GENERIC) while preserving children.
     let skip_self = role == ROLE_ROOT || (role == ROLE_GENERIC && name.is_empty() && handle.is_empty())
     let child_depth = if skip_self { depth } else { depth + 1 }
+
+    let total_rows = if role == ROLE_LIST { count_direct_children(snap, idx) } else { 0 }
+    let r_start: u64 = if range.has_range {
+        if range.start.to_u64() > total_rows { total_rows } else { range.start.to_u64() }
+    } else {
+        0
+    }
+    let r_end: u64 = if range.has_range {
+        let clamped = if range.end.to_u64() > total_rows { total_rows } else { range.end.to_u64() }
+        if clamped < r_start { r_start } else { clamped }
+    } else {
+        total_rows
+    }
 
     if !skip_self {
         for _ in 0..depth {
@@ -178,8 +367,9 @@ priv fn emit_node(
         append_flag_badges(mut out, snap.flags[i])
 
         if role == ROLE_LIST {
-            let total_rows = count_direct_children(snap, idx)
-            if total_rows > options.max_list_rows {
+            if range.has_range {
+                out.push_str(" (showing ${r_start}..${r_end} of ${total_rows})")
+            } else if total_rows > options.max_list_rows {
                 out.push_str(" (${options.max_list_rows}/${total_rows} shown)")
             }
         }
@@ -189,15 +379,51 @@ priv fn emit_node(
         out.push_byte('\n')
     }
 
-    // Emit children, folding long lists cleanly with a --range hint.
+    // Emit children, with explicit --range slicing or default list folding.
     let ch = snap.first_child[i]
+    if role == ROLE_LIST && range.has_range {
+        let pos: u64 = 0
+        let emitted: u64 = 0
+        while ch != NONE_IDX {
+            if pos >= r_start && pos < r_end {
+                emit_node(snap, ch, child_depth, included, options, range, mut out)
+                if included[ch.to_u64()] {
+                    emitted += 1
+                }
+            }
+            pos += 1
+            ch = snap.next_sibling[ch.to_u64()]
+        }
+        let shown_end = r_start + emitted
+        if shown_end < total_rows {
+            for _ in 0..child_depth {
+                out.push_str("  ")
+            }
+            let page = if r_end > r_start {
+                r_end - r_start
+            } else if options.max_list_rows > 0 {
+                options.max_list_rows
+            } else {
+                20
+            }
+            let next_end = shown_end + page
+            out.push_str("... (showing ${r_start}..${shown_end} of ${total_rows}; use --range ${shown_end}:${next_end})\n")
+        } else if r_start > 0 {
+            for _ in 0..child_depth {
+                out.push_str("  ")
+            }
+            out.push_str("... (showing ${r_start}..${shown_end} of ${total_rows}; end of list)\n")
+        }
+        return
+    }
+
     let emitted_children: u64 = 0
     let folded: u64 = 0
     while ch != NONE_IDX {
         if role == ROLE_LIST && emitted_children >= options.max_list_rows {
             folded += 1
         } else {
-            emit_node(snap, ch, child_depth, included, options, mut out)
+            emit_node(snap, ch, child_depth, included, options, range, mut out)
             if included[ch.to_u64()] {
                 emitted_children += 1
             }

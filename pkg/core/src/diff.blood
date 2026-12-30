@@ -79,7 +79,7 @@ fn diff_node_pair(old: Snapshot, old_idx: u32, new: Snapshot, new_idx: u32, mut 
         || old_val != new_val
         || old_flags != new_flags
     {
-        if new.roles[ni] != ROLE_ROOT && new.roles[ni] != ROLE_GENERIC {
+        if new.roles[ni] != ROLE_ROOT && (new.roles[ni] != ROLE_GENERIC || !new_name.is_empty() || !old_name.is_empty()) {
             diff.entries.push(DeltaEntry {
                 kind: .Changed,
                 role: new.roles[ni],
@@ -231,9 +231,21 @@ pub fn format_delta(
         if !e.name.is_empty() {
             out.push_str(" \"${e.name}\"")
         }
-        if !e.new_val.is_empty() || !e.old_val.is_empty() {
-            if e.old_val != e.new_val {
-                out.push_str(" val=\"${e.new_val}\"")
+        match e.kind {
+            .Added => {
+                if !e.new_val.is_empty() {
+                    out.push_str(" val=\"${e.new_val}\"")
+                }
+            }
+            .Removed => {
+                if !e.old_val.is_empty() {
+                    out.push_str(" val=\"${e.old_val}\"")
+                }
+            }
+            .Changed => {
+                if e.old_val != e.new_val {
+                    out.push_str(" val=\"${e.new_val}\"")
+                }
             }
         }
         append_flag_badges(mut out, e.flags)

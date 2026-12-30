@@ -188,3 +188,246 @@ test "ipc frame codec round-trips header and payload" {
     let bad_hdr = std.bytes.of_str("NOPE1234")
     assert (try decode_ipc_header(bad_hdr.view_of())).is_err()
 }
+
+test "range parser handles colon and dotdot forms and rejects invalid ranges" {
+    let r1 = parse_range("3:8")?
+    assert r1.has_range && r1.start == 3u32 && r1.end == 8u32
+
+    let r2 = parse_range(" 10..25 ")?
+    assert r2.has_range && r2.start == 10u32 && r2.end == 25u32
+
+    let r3 = parse_range("0:0")?
+    assert r3.has_range && r3.start == 0u32 && r3.end == 0u32
+
+    assert (try parse_range("")).is_err()
+    assert (try parse_range("10")).is_err()
+    assert (try parse_range("10:5")).is_err()
+    assert (try parse_range(":5")).is_err()
+    assert (try parse_range("abc:5")).is_err()
+}
+
+test "range pagination slices lists in document order and emits accurate hints" {
+    let s = Snapshot.new(1u32, "tab:1", "Jobs", "https://ci.local/jobs", 1280u16, 800u16, 0u32, 4000u32)
+    let vis_vp = FLAG_VISIBLE | FLAG_IN_VIEWPORT
+    let root = s.add_node(NONE_IDX, ROLE_ROOT, vis_vp, RectI16.empty(), 1u64, "", "", "")
+    let list = s.add_node(root, ROLE_LIST, vis_vp, RectI16.empty(), 2u64, "Runs", "", "")
+    for i in 0u64..12u64 {
+        let _ = s.add_node(list, ROLE_ROW, vis_vp, RectI16.empty(), 100u64 + i, "job-${i}", "", "job-${i}")
+    }
+    s.finalize()
+
+    let opts = FormatOptions.defaults()
+    // Middle slice [3..7)
+    let mid = format_snapshot_with_range(s, opts, parse_range("3:7")?)
+    assert mid.contains("list @l1 \"Runs\" (showing 3..7 of 12):")
+    assert !mid.contains("row \"job-2\"")
+    assert mid.contains("row \"job-3\"")
+    assert mid.contains("row \"job-6\"")
+    assert !mid.contains("row \"job-7\"")
+    assert mid.contains("... (showing 3..7 of 12; use --range 7:11)")
+
+    // Tail slice [9..15) clamped to 12
+    let tail = format_snapshot_with_range(s, opts, parse_range("9:15")?)
+    assert tail.contains("list @l1 \"Runs\" (showing 9..12 of 12):")
+    assert tail.contains("row \"job-9\"")
+    assert tail.contains("row \"job-11\"")
+    assert tail.contains("... (showing 9..12 of 12; end of list)")
+}
+
+test "resolve_focus_ref and focus_node filter to subtree with breadcrumb and budget" {
+    let s = build_sample_settings_page(1u32, true, false)
+
+    // Both "@l1" and bare "l1" resolve to the Tokens list node; unknown returns NONE_IDX.
+    let list_idx = resolve_focus_ref(s, "@l1")
+    assert list_idx != NONE_IDX
+    assert resolve_focus_ref(s, "l1") == list_idx
+    assert resolve_focus_ref(s, "@z99") == NONE_IDX
+    assert resolve_focus_ref(s, "   ") == NONE_IDX
+
+    let opts = FormatOptions {
+        budget_tokens: 180,
+        max_list_rows: 10,
+        collapse_nav: false,
+        focus_node: list_idx,
+    }
+    let focused = format_snapshot(s, opts)
+    assert focused.contains("focus: main > list @l1 \"Tokens\"")
+    assert focused.contains("row \"deploy-key\"")
+    assert focused.contains("row \"ci-runner\"")
+    // Outside-focus nav and form must be excluded.
+    assert !focused.contains("Skills")
+    assert !focused.contains("New token")
+}
+
+test "budget priority order preserves alerts and focused controls over low-priority chrome" {
+    let s = Snapshot.new(1u32, "tab:1", "Dash", "https://dash.local", 1280u16, 800u16, 0u32, 2000u32)
+    let vis_off = FLAG_VISIBLE
+    let vis_vp = FLAG_VISIBLE | FLAG_IN_VIEWPORT
+    let root = s.add_node(NONE_IDX, ROLE_ROOT, vis_vp, RectI16.empty(), 1u64, "", "", "")
+    // Add many low-priority offscreen nav links (priority 3/4) before the alert (priority 0).
+    let nav = s.add_node(root, ROLE_NAV, vis_off, RectI16.empty(), 2u64, "Footer", "", "")
+    for i in 0u64..20u64 {
+        let _ = s.add_node(nav, ROLE_TEXT, vis_off, RectI16.empty(), 50u64 + i, "footer-item-${i}-padding-text", "", "")
+    }
+    let _ = s.add_node(root, ROLE_ALERT, vis_vp, RectI16.empty(), 999u64, "Session expiring", "", "")
+    s.finalize()
+
+    let tight = FormatOptions {
+        budget_tokens: 40,
+        max_list_rows: 10,
+        collapse_nav: false,
+        focus_node: NONE_IDX,
+    }
+    let out = format_snapshot(s, tight)
+    assert out.contains("alert @m1 \"Session expiring\"")
+    assert !out.contains("footer-item-19-padding-text")
+}
+
+test "ref guard covers stale_gen, stale_gone, stale_shifted, named occlusion blocker, and disabled" {
+    let s2 = build_sample_settings_page(5u32, false, false)
+    let .Some(guard) = resolve_ref(s2, "@b2") else { assert false; return }
+
+    // 1. StaleGen when live snapshot generation reset below guard.gen.
+    let s_old = build_sample_settings_page(1u32, false, false)
+    let chk_gen = verify_ref(guard, s_old, false)
+    assert match chk_gen { .StaleGen { expected_gen, live_gen, .. } => expected_gen == 5u32 && live_gen == 1u32, _ => false }
+    let gen_err = format_ref_error(chk_gen)
+    assert gen_err.contains("err stale_gen @b2 from gen:5 is invalid for live gen:1")
+
+    // 2. StaleMissing (gone) when backend_id no longer exists.
+    let s_gone = Snapshot.new(6u32, "tab:2", "Empty", "https://hub.local", 1280u16, 800u16, 0u32, 0u32)
+    let _ = s_gone.add_node(NONE_IDX, ROLE_ROOT, FLAG_VISIBLE, RectI16.empty(), 1u64, "", "", "")
+    s_gone.finalize()
+    let chk_gone = verify_ref(guard, s_gone, false)
+    assert match chk_gone { .StaleMissing { .. } => true, _ => false }
+    assert format_ref_error(chk_gone).contains("err stale_gone @b2 \"Revoke\" no longer exists")
+
+    // 3. Named occlusion blocker @d1 in error diagnostic.
+    let s_modal = build_sample_settings_page(6u32, false, true)
+    let chk_occ = verify_ref(guard, s_modal, false)
+    let occ_err = format_ref_error(chk_occ)
+    assert occ_err.contains("err occluded @b2 blocked by @d1 \"Cookie preferences\" (dismiss @d1 or pass --force)")
+
+    // 4. StaleShifted without row_key omits empty row suffix.
+    let s_shift = Snapshot.new(7u32, "tab:2", "Shift", "https://hub.local", 1280u16, 800u16, 0u32, 0u32)
+    let r = s_shift.add_node(NONE_IDX, ROLE_ROOT, FLAG_VISIBLE, RectI16.empty(), 1u64, "", "", "")
+    let _ = s_shift.add_node(r, ROLE_BUTTON, FLAG_VISIBLE | FLAG_INTERACTIVE, RectI16.empty(), 11u64, "Delete All", "", "")
+    s_shift.finalize()
+    let shift_err = format_ref_error(verify_ref(guard, s_shift, false))
+    assert shift_err == "err stale_shifted @b2 expected \"Revoke\" but node is now \"Delete All\""
+
+    // 5. Disabled diagnostic + force override.
+    let .Some(create_guard) = resolve_ref(s2, "@b3") else { assert false; return }
+    assert format_ref_error(verify_ref(create_guard, s2, false)) == "err disabled @b3 \"Create\" is disabled"
+    assert match verify_ref(create_guard, s2, true) { .Valid { .. } => true, _ => false }
+}
+
+test "diff preserves removed values and reports no-op cleanly" {
+    let s1 = build_sample_settings_page(1u32, false, false)
+    let same = diff_snapshots(s1, s1)
+    assert same.skipped_subtrees == 1
+    assert same.entries.is_empty()
+    assert format_delta("noop", 1, same, [], 10).contains("= no semantic changes")
+
+    let s2 = Snapshot.new(2u32, "tab:2", "Cleared", "https://hub.local", 1280u16, 800u16, 0u32, 0u32)
+    let _ = s2.add_node(NONE_IDX, ROLE_ROOT, FLAG_VISIBLE, RectI16.empty(), 1u64, "", "", "")
+    s2.finalize()
+    let d_rm = diff_snapshots(s1, s2)
+    let txt = format_delta("clear", 5, d_rm, [], 50)
+    assert txt.contains("- input @i1 \"Name\" val=\"staging\"")
+}
+
+test "batch DSL handles escapes, flag order, empty quotes, and strict validation" {
+    assert match parse_step("fill @i1 \"line1\\nline2\\tok\"")? {
+        .Fill { target, value } => target == "@i1" && value == "line1\nline2\tok",
+        _ => false,
+    }
+    assert match parse_step("fill @i1 \"\"")? {
+        .Fill { target, value } => target == "@i1" && value == "",
+        _ => false,
+    }
+    assert match parse_step("click --force @b3")? {
+        .Click { target, force } => target == "@b3" && force,
+        _ => false,
+    }
+    assert match parse_step("wait --timeout 1500 'Saved changes'")? {
+        .WaitText { text, timeout_ms } => text == "Saved changes" && timeout_ms == 1500,
+        _ => false,
+    }
+    assert match parse_step("scroll -250")? {
+        .Scroll { dy } => dy == -250i32,
+        _ => false,
+    }
+    assert (try parse_step("wait \"hi\" --timeout")).is_err()
+    assert (try parse_step("if @b1 click extra")).is_err()
+    assert (try parse_step("click @b1 --unknown")).is_err()
+    assert (try parse_step("scroll nope")).is_err()
+}
+
+test "IPC payload codecs round-trip SnapReq, DoReq, ShotReq, EvalReq, and WatchReq" {
+    // SnapReq full round-trip with focus and range.
+    let sr = SnapReq {
+        target_id: "tab:2",
+        budget_tokens: 600,
+        collapse_nav: true,
+        focus_ref: "@l1",
+        range: RangeSlice.of(5u32, 15u32),
+    }
+    let sr_dec = SnapReq.decode(sr.encode())?
+    assert sr_dec.target_id == "tab:2"
+    assert sr_dec.budget_tokens == 600
+    assert sr_dec.collapse_nav
+    assert sr_dec.focus_ref == "@l1"
+    assert sr_dec.range.has_range && sr_dec.range.start == 5u32 && sr_dec.range.end == 15u32
+
+    // Backwards-compatible legacy 3-line OP_SNAP payload.
+    let legacy = SnapReq.decode("tab:1\n800\n0")?
+    assert legacy.target_id == "tab:1" && legacy.budget_tokens == 800 && !legacy.collapse_nav
+    assert legacy.focus_ref == "" && !legacy.range.has_range
+    assert (try SnapReq.decode("")).is_err()
+
+    // DoReq round-trip.
+    let dr = DoReq { target_id: "tab:1", steps: ["fill @i1 \"abc\"", "click @b1"] }
+    let dr_dec = DoReq.decode(dr.encode())?
+    assert dr_dec.target_id == "tab:1" && dr_dec.steps.len() == 2 && dr_dec.steps[1] == "click @b1"
+    assert (try DoReq.decode("tab:1\n\n")).is_err()
+
+    // ShotReq round-trip.
+    let sh = ShotReq { target_id: "tab:1", focus_ref: "@b2", out_path: "/tmp/a.png", full_page: true }
+    let sh_dec = ShotReq.decode(sh.encode())?
+    assert sh_dec.target_id == "tab:1" && sh_dec.focus_ref == "@b2" && sh_dec.out_path == "/tmp/a.png" && sh_dec.full_page
+
+    // EvalReq preserves multi-line JS verbatim.
+    let ev = EvalReq { target_id: "tab:1", expression: "const x = 1;\nreturn x + 2;" }
+    let ev_dec = EvalReq.decode(ev.encode())?
+    assert ev_dec.target_id == "tab:1" && ev_dec.expression == "const x = 1;\nreturn x + 2;"
+    assert (try EvalReq.decode("tab:1")).is_err()
+
+    // WatchReq round-trip.
+    let wr = WatchReq { target_id: "tab:3", timeout_ms: 2500, filter: "net,console" }
+    let wr_dec = WatchReq.decode(wr.encode())?
+    assert wr_dec.target_id == "tab:3" && wr_dec.timeout_ms == 2500 && wr_dec.filter == "net,console"
+    assert (try WatchReq.decode("tab:3\nnotanumber\n")).is_err()
+}
+
+test "settle state machine latches dialogs, computes deadlines, and handles predicate/timeout" {
+    let cfg = SettleConfig.defaults()
+    let st = SettleState.start(1000u64, cfg)
+    assert st.next_deadline_ns() == 1000u64 + cfg.reaction_window_ns
+
+    // Dialog opens and stays latched on subsequent ticks.
+    assert st.step(.DialogOpen { now_ns: 2000u64 }) == .DialogOpened
+    assert st.step(.Tick { now_ns: 3000u64 }) == .DialogOpened
+
+    // Predicate hit exits immediately.
+    let st2 = SettleState.start(0u64, cfg)
+    assert st2.step(.PredicateHit { now_ns: 5_000_000u64 }) == .PredicateMatched
+
+    // Deadline switches to hard cap while fetch is inflight, then quiet window once fetch finishes.
+    let st3 = SettleState.start(0u64, cfg)
+    assert st3.step(.FetchStart { now_ns: 10_000_000u64 }) == .Waiting
+    assert st3.next_deadline_ns() == cfg.timeout_ns
+    assert st3.step(.FetchEnd { now_ns: 40_000_000u64 }) == .Waiting
+    assert st3.next_deadline_ns() == 40_000_000u64 + cfg.quiet_window_ns
+    assert st3.step(.Tick { now_ns: cfg.timeout_ns }) == .TimedOut
+}
