@@ -8,16 +8,105 @@ pub const WS_OP_CLOSE: u8 = 0x8u8
 pub const WS_OP_PING: u8 = 0x9u8
 pub const WS_OP_PONG: u8 = 0xAu8
 
+/// RFC 6455 §1.3 WebSocket handshake magic GUID.
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// Hard safety cap for a single WS frame or reassembled WS message (64 MiB).
+pub const WS_MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024
+
 @derive(Show)
 pub struct WireError {
     pub detail: str
 }
 
-/// Encode a single masked RFC 6455 client WebSocket frame (zero external deps).
-pub fn encode_ws_client_frame(opcode: u8, payload: [u8], mask_key: [u8; 4]) -> std.bytes.Bytes {
+/// Structured CDP protocol error decoded from `{"id":..., "error":{"code":..., "message":...}}`.
+@derive(Show)
+pub struct ProtocolError {
+    pub code: i64
+    pub message: str
+    pub data: str
+}
+
+/// Compute the expected RFC 6455 `Sec-WebSocket-Accept` header value for `client_key`.
+pub fn compute_ws_accept(client_key: str) -> str {
+    let h = std.crypto.Sha1.new()
+    h.update(std.bytes.of_str(client_key).view_of())
+    h.update(std.bytes.of_str(WS_GUID).view_of())
+    let digest = h.finish()
+    std.enc.base64_str(digest[0..20], std.enc.Base64.Standard)
+}
+
+/// Parse `Content-Length` from HTTP response headers (case-insensitive).
+/// Returns `.None` if no valid `Content-Length` header is present.
+pub fn parse_http_content_length(http_headers: str) -> Option<u64> {
+    let lines = http_headers.split("\r\n")
+    for i in 1..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        let colon = ln.find(":") catch { NotFound => continue }
+        let key = ln[0..colon].trim().lower()
+        if key == "content-length" {
+            let val = ln[(colon + 1)..ln.len()].trim()
+            let parsed: Option<u64> = try std.num.parse_u64(val)
+            if parsed is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+/// Verify an HTTP 101 Switching Protocols response against RFC 6455 §4.1.
+pub fn verify_ws_handshake_response(http_headers: str, client_key: str) fails { WireError } {
+    let lines = http_headers.split("\r\n")
+    if lines.is_empty() {
+        fail WireError { detail: "empty HTTP upgrade response" }
+    }
+    let status = lines[0].trim()
+    if !status.starts_with("HTTP/1.1 101") && !status.starts_with("HTTP/1.0 101") {
+        fail WireError { detail: "CDP server did not return 101 Switching Protocols: ${status}" }
+    }
+
+    let got_upgrade = false
+    let got_connection = false
+    let got_accept = ""
+    for i in 1..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        let colon = ln.find(":") catch { NotFound => continue }
+        let key = ln[0..colon].trim().lower()
+        let val = ln[(colon + 1)..ln.len()].trim()
+        if key == "upgrade" {
+            if val.lower() == "websocket" {
+                got_upgrade = true
+            }
+        } else if key == "connection" {
+            if val.lower().contains("upgrade") {
+                got_connection = true
+            }
+        } else if key == "sec-websocket-accept" {
+            got_accept = val.clone()
+        }
+    }
+
+    if !got_upgrade {
+        fail WireError { detail: "missing or invalid Upgrade: websocket header in 101 response" }
+    }
+    if !got_connection {
+        fail WireError { detail: "missing or invalid Connection: Upgrade header in 101 response" }
+    }
+    let expected = compute_ws_accept(client_key)
+    if got_accept != expected {
+        fail WireError { detail: "Sec-WebSocket-Accept mismatch: expected ${expected}, got ${got_accept}" }
+    }
+}
+
+/// Encode a single masked RFC 6455 client WebSocket frame with explicit FIN bit.
+pub fn encode_ws_client_frame_fin(fin: bool, opcode: u8, payload: [u8], mask_key: [u8; 4]) -> std.bytes.Bytes {
     let n = payload.len()
     let out = std.bytes.Bytes.with_capacity(n + 14)
-    out.push_byte(0x80u8 | (opcode & 0x0Fu8)) // FIN=1
+    let fin_bit: u8 = if fin { 0x80u8 } else { 0x00u8 }
+    out.push_byte(fin_bit | (opcode & 0x0Fu8))
 
     if n < 126 {
         out.push_byte(0x80u8 | n.to_u8())
@@ -39,6 +128,11 @@ pub fn encode_ws_client_frame(opcode: u8, payload: [u8], mask_key: [u8; 4]) -> s
         out.push_byte(payload[i] ^ m)
     }
     out
+}
+
+/// Encode a single final (FIN=1) masked RFC 6455 client WebSocket frame.
+pub fn encode_ws_client_frame(opcode: u8, payload: [u8], mask_key: [u8; 4]) -> std.bytes.Bytes {
+    encode_ws_client_frame_fin(true, opcode, payload, mask_key)
 }
 
 pub struct DecodedWsFrame {
@@ -88,7 +182,7 @@ pub fn try_decode_ws_frame(buf: [u8]) -> Option<DecodedWsFrame> fails { WireErro
         pos += 4
     }
 
-    if payload_len > 64 * 1024 * 1024 {
+    if payload_len > WS_MAX_MESSAGE_BYTES {
         fail WireError { detail: "websocket frame exceeds 64 MiB safety cap" }
     }
     if buf.len() < pos + payload_len {
@@ -112,6 +206,89 @@ pub fn try_decode_ws_frame(buf: [u8]) -> Option<DecodedWsFrame> fails { WireErro
     })
 }
 
+/// Complete reassembled WebSocket message (either a data message or an interleaved control frame).
+pub struct WsMessage {
+    pub opcode: u8
+    pub payload: Vec<u8>
+}
+
+/// RFC 6455 §5.4 fragmented-frame reassembler.
+/// Supports interleaved control frames (Ping/Pong/Close) without disrupting an active fragment stream.
+pub struct WsReassembler {
+    pub active: bool
+    pub opcode: u8
+    pub buf: std.bytes.Bytes
+}
+
+pub fn WsReassembler.new() -> WsReassembler {
+    WsReassembler {
+        active: false,
+        opcode: 0u8,
+        buf: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn WsReassembler.feed(mut r: WsReassembler, move fr: DecodedWsFrame) -> Option<WsMessage> fails { WireError } {
+    // Control frames (opcode >= 0x8) MUST NOT be fragmented and may interleave data fragments.
+    if fr.opcode >= 0x8u8 {
+        if !fr.fin {
+            fail WireError { detail: "fragmented websocket control frame (opcode=${fr.opcode})" }
+        }
+        return .Some(WsMessage { opcode: fr.opcode, payload: fr.payload })
+    }
+
+    if fr.opcode == WS_OP_CONT {
+        if !r.active {
+            fail WireError { detail: "unexpected websocket continuation frame without initial fragment" }
+        }
+        if r.buf.len() + fr.payload.len() > WS_MAX_MESSAGE_BYTES {
+            r.active = false
+            r.opcode = 0u8
+            r.buf = std.bytes.Bytes.new()
+            fail WireError { detail: "reassembled websocket message exceeds 64 MiB safety cap" }
+        }
+        r.buf.push_bytes(fr.payload.view_of())
+        if fr.fin {
+            let op = r.opcode
+            let assembled = std.bytes.Bytes.into_vec(move r.buf)
+            r.active = false
+            r.opcode = 0u8
+            r.buf = std.bytes.Bytes.new()
+            return .Some(WsMessage { opcode: op, payload: move assembled })
+        }
+        return .None
+    }
+
+    // Data frame (TEXT / BIN)
+    if r.active {
+        fail WireError { detail: "unexpected new data frame (opcode=${fr.opcode}) while fragmented message is active" }
+    }
+    if fr.fin {
+        return .Some(WsMessage { opcode: fr.opcode, payload: fr.payload })
+    }
+    r.active = true
+    r.opcode = fr.opcode
+    r.buf = std.bytes.Bytes.with_capacity(fr.payload.len())
+    r.buf.push_bytes(fr.payload.view_of())
+    .None
+}
+
+/// Format an RFC 6455 Close frame payload into a human-readable reason string.
+pub fn decode_ws_close_reason(payload: [u8]) -> str {
+    if payload.len() < 2 {
+        return "no close code"
+    }
+    let code = (payload[0].to_u16() << 8u16) | payload[1].to_u16()
+    if payload.len() == 2 {
+        return "code ${code}"
+    }
+    let reason = std.text.from_utf8_slice(payload[2..payload.len()]) ?? ""
+    if reason.is_empty() {
+        return "code ${code}"
+    }
+    "code ${code}: ${reason}"
+}
+
 /// Encode a CDP JSON-RPC command frame.
 pub fn encode_cdp_cmd(id: u64, method: str, params_json: str) -> str {
     let out = std.bytes.Bytes.with_capacity(64 + method.len() + params_json.len())
@@ -125,6 +302,28 @@ pub fn encode_cdp_cmd(id: u64, method: str, params_json: str) -> str {
     }
     out.push_byte('}')
     out.to_str() ?? "{}"
+}
+
+/// Parse a CDP JSON-RPC error object if present (`{"id":..., "error":{"code":..., "message":...}}`).
+pub fn parse_cdp_error(msg_json: str) -> Option<ProtocolError> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(msg_json).view_of())
+    let err_obj = match cur.get_field("error") ?? .None {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let code = match err_obj.get_field("code") ?? .None {
+        .Some(v) => v.as_i64() ?? -32000i64,
+        .None => -32000i64,
+    }
+    let message = match err_obj.get_field("message") ?? .None {
+        .Some(v) => v.as_str() ?? "unknown CDP error",
+        .None => "unknown CDP error",
+    }
+    let data = match err_obj.get_field("data") ?? .None {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    .Some(ProtocolError { code, message, data })
 }
 
 /// Parse Chrome/Ardia `GET /json/list` output into TargetInfo + ws paths.
@@ -188,6 +387,7 @@ priv fn row_str(row: std.json.Cursor, idx: u64) -> str {
 }
 
 /// Decode the 1-RTT flat collector JSON payload directly into a finalized SoA Snapshot!
+/// Supports optional 12th tuple element `blockerIdx` (`-1` if unblocked, else node index of blocker).
 pub fn decode_flat_wire_snapshot(target_id: str, gen: u32, wire_json: str) -> axon.core.Snapshot fails { WireError } {
     let cur = std.json.Cursor.new(std.bytes.of_str(wire_json).view_of())
     let title = match cur.get_field("t") ?? .None {
@@ -204,6 +404,7 @@ pub fn decode_flat_wire_snapshot(target_id: str, gen: u32, wire_json: str) -> ax
     let sm = (cur.i64_or("sm", 0) ?? 0).to_u32()
 
     let snap = axon.core.Snapshot.new(gen, target_id, title, url, vw, vh, sy, sm)
+    let blockers: Vec<i64> = []
     let nodes_opt = cur.get_field("n") catch {
         e => fail WireError { detail: "missing n field: ${e}" }
     }
@@ -226,6 +427,7 @@ pub fn decode_flat_wire_snapshot(target_id: str, gen: u32, wire_json: str) -> ax
             let name = row_str(row, 8)
             let val = row_str(row, 9)
             let row_key = row_str(row, 10)
+            let blk = row_i64(row, 11, -1)
 
             let _ = snap.add_node(
                 parent,
@@ -237,13 +439,23 @@ pub fn decode_flat_wire_snapshot(target_id: str, gen: u32, wire_json: str) -> ax
                 val,
                 row_key,
             )
+            blockers.push(blk)
         }
     }
+
+    let n_nodes = snap.node_count()
+    for i in 0..blockers.len() {
+        let blk = blockers[i]
+        if blk >= 0 && blk.to_u64() < n_nodes && blk.to_u64() != i {
+            snap.set_occluded_by(i.to_u32(), blk.to_u32())
+        }
+    }
+
     snap.finalize()
     snap
 }
 
-/// Extract passive telemetry (console errors, failed network requests, JS dialogs)
+/// Extract passive telemetry (JS exceptions, console errors, network failures, HTTP >=400, JS dialogs)
 /// from an unsolicited CDP push event JSON message.
 pub fn extract_cdp_telemetry(msg_json: str) -> Option<axon.core.TelemetryEvent> {
     let cur = std.json.Cursor.new(std.bytes.of_str(msg_json).view_of())
@@ -259,13 +471,64 @@ pub fn extract_cdp_telemetry(msg_json: str) -> Option<axon.core.TelemetryEvent> 
     match method {
         "Runtime.exceptionThrown" => {
             let text = match params.get_field("exceptionDetails") ?? .None {
-                .Some(d) => match d.get_field("text") ?? .None {
-                    .Some(t) => t.as_str() ?? "uncaught exception",
-                    .None => "uncaught exception",
-                },
+                .Some(d) => {
+                    let desc = match d.get_field("exception") ?? .None {
+                        .Some(ex) => match ex.get_field("description") ?? .None {
+                            .Some(ds) => ds.as_str() ?? "",
+                            .None => "",
+                        },
+                        .None => "",
+                    }
+                    if !desc.is_empty() {
+                        desc
+                    } else {
+                        match d.get_field("text") ?? .None {
+                            .Some(t) => t.as_str() ?? "uncaught exception",
+                            .None => "uncaught exception",
+                        }
+                    }
+                }
                 .None => "uncaught exception",
             }
             .Some(axon.core.TelemetryEvent { kind: "js.exception", message: text })
+        }
+        "Runtime.consoleAPICalled" => {
+            let level = match params.get_field("type") ?? .None {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            if level != "error" {
+                return .None
+            }
+            let buf = std.bytes.Bytes.new()
+            if (params.get_field("args") ?? .None) is .Some(args_arr) {
+                let a = args_arr
+                let first = true
+                while true {
+                    let elem = a.next_elem() ?? .None
+                    let .Some(arg) = elem else { break }
+                    let piece = match arg.get_field("value") ?? .None {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    }
+                    let final_piece = if !piece.is_empty() {
+                        piece
+                    } else {
+                        match arg.get_field("description") ?? .None {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => "",
+                        }
+                    }
+                    if !final_piece.is_empty() {
+                        if !first { buf.push_byte(' ') }
+                        first = false
+                        buf.push_str(final_piece)
+                    }
+                }
+            }
+            let msg = buf.to_str() ?? ""
+            let out_msg = if msg.is_empty() { "console.error" } else { msg }
+            .Some(axon.core.TelemetryEvent { kind: "console.error", message: out_msg })
         }
         "Network.loadingFailed" => {
             let err_text = match params.get_field("errorText") ?? .None {
@@ -273,6 +536,25 @@ pub fn extract_cdp_telemetry(msg_json: str) -> Option<axon.core.TelemetryEvent> 
                 .None => "network failure",
             }
             .Some(axon.core.TelemetryEvent { kind: "net.fail", message: err_text })
+        }
+        "Network.responseReceived" => {
+            let resp = match params.get_field("response") ?? .None {
+                .Some(r) => r,
+                .None => return .None,
+            }
+            let status = match resp.get_field("status") ?? .None {
+                .Some(v) => v.as_i64() ?? 0i64,
+                .None => 0i64,
+            }
+            if status < 400i64 {
+                return .None
+            }
+            let url = match resp.get_field("url") ?? .None {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            let msg = if url.is_empty() { "${status}" } else { "${status} ${url}" }
+            .Some(axon.core.TelemetryEvent { kind: "net.http", message: msg })
         }
         "Page.javascriptDialogOpening" => {
             let msg = match params.get_field("message") ?? .None {
