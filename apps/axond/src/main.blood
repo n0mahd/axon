@@ -117,8 +117,17 @@ struct ResolvedTarget {
     ws_url: str
 }
 
+/// Resolved live native desktop window combining AT-SPI2 identity and stable `@win:N` handle.
+struct ResolvedWin {
+    native_id: str
+    handle: str
+    title: str
+    url: str
+}
+
 /// Pure in-memory daemon metadata:
 /// - Monotonically assigned stable `@tab:N` handles per CDP `targetId`
+/// - Monotonically assigned stable `@win:N` handles per AT-SPI2 window `<bus>:<path>`
 /// - Per-target `last_snap` and `next_gen` for O(1) Merkle diffs and live triple-guarded `@ref` verification
 pub struct DaemonState {
     pub cdp_port: u16
@@ -126,6 +135,11 @@ pub struct DaemonState {
     pub known_cdp_ids: Vec<str>
     pub cdp_id_to_handle: Map<str, str>
     pub handle_to_cdp_id: Map<str, str>
+    pub next_win_num: u64
+    pub known_win_ids: Vec<str>
+    pub win_id_to_handle: Map<str, str>
+    pub handle_to_win_id: Map<str, str>
+    pub win_node_maps: Map<str, Map<u64, axon.native.NodeAddr>>
     pub last_snaps: Map<str, axon.core.Snapshot>
     pub next_gens: Map<str, u32>
     pub running: bool
@@ -138,6 +152,11 @@ pub fn DaemonState.new(cdp_port: u16) -> DaemonState {
         known_cdp_ids: [],
         cdp_id_to_handle: Map.new<str, str>(),
         handle_to_cdp_id: Map.new<str, str>(),
+        next_win_num: 1u64,
+        known_win_ids: [],
+        win_id_to_handle: Map.new<str, str>(),
+        handle_to_win_id: Map.new<str, str>(),
+        win_node_maps: Map.new<str, Map<u64, axon.native.NodeAddr>>(),
         last_snaps: Map.new<str, axon.core.Snapshot>(),
         next_gens: Map.new<str, u32>(),
         running: true,
@@ -241,6 +260,111 @@ pub fn sync_target_handles(mut st: DaemonState, discovered: Vec<axon.cdp.Discove
     }
     st.known_cdp_ids = move kept_ids
     (resolved, dead_ids)
+}
+
+/// Assign stable monotonically increasing `win:N` handles per AT-SPI2 window ID (`<bus>:<path>`).
+pub fn sync_window_handles(mut st: DaemonState, discovered: Vec<axon.core.TargetInfo>) -> Vec<ResolvedWin> {
+    let alive_ids: Vec<str> = []
+    let resolved: Vec<ResolvedWin> = []
+
+    for i in 0..discovered.len() {
+        let info = discovered[i]
+        let wid = info.id.clone()
+        if !contains_str(alive_ids, wid) {
+            alive_ids.push(wid.clone())
+        }
+        let handle = match try st.win_id_to_handle.get(wid) {
+            .Ok(existing) => existing.clone(),
+            .Err(_) => {
+                let h = "win:${st.next_win_num}"
+                st.next_win_num += 1u64
+                st.win_id_to_handle.insert(wid.clone(), h.clone())
+                st.handle_to_win_id.insert(h.clone(), wid.clone())
+                if !contains_str(st.known_win_ids, wid) {
+                    st.known_win_ids.push(wid.clone())
+                }
+                h
+            }
+        }
+        resolved.push(ResolvedWin {
+            native_id: wid,
+            handle,
+            title: info.title.clone(),
+            url: info.url.clone(),
+        })
+    }
+
+    let kept_ids: Vec<str> = []
+    for i in 0..st.known_win_ids.len() {
+        let wid = st.known_win_ids[i]
+        if contains_str(alive_ids, wid) {
+            kept_ids.push(wid.clone())
+        } else {
+            if st.win_id_to_handle.remove(wid) is .Some(old_h) {
+                let _ = st.handle_to_win_id.remove(old_h)
+            }
+            let snap_key = "win:${wid}"
+            let _ = st.last_snaps.remove(snap_key)
+            let _ = st.next_gens.remove(snap_key)
+            let _ = st.win_node_maps.remove(snap_key)
+        }
+    }
+    st.known_win_ids = move kept_ids
+    resolved
+}
+
+pub fn is_native_target_id(st: DaemonState, raw_id: str) -> bool {
+    let clean = if raw_id.starts_with("@") {
+        raw_id[1..raw_id.len()].clone()
+    } else {
+        raw_id.clone()
+    }
+    if clean.starts_with("win:") || clean.contains(":/") {
+        return true
+    }
+    if (try st.handle_to_win_id.get(clean)) is .Ok(_) {
+        return true
+    }
+    if (try st.win_id_to_handle.get(clean)) is .Ok(_) {
+        return true
+    }
+    false
+}
+
+fn resolve_window_by_id(st: DaemonState, resolved: Vec<ResolvedWin>, want_id: str) -> Option<ResolvedWin> {
+    let clean = if want_id.starts_with("@") {
+        want_id[1..want_id.len()].clone()
+    } else {
+        want_id.clone()
+    }
+    let want_native_id = match try st.handle_to_win_id.get(clean) {
+        .Ok(nid) => nid.clone(),
+        .Err(_) => clean.clone(),
+    }
+    for i in 0..resolved.len() {
+        let r = resolved[i]
+        if r.native_id == want_native_id || r.handle == clean {
+            return .Some(ResolvedWin {
+                native_id: r.native_id.clone(),
+                handle: r.handle.clone(),
+                title: r.title.clone(),
+                url: r.url.clone(),
+            })
+        }
+    }
+    .None
+}
+
+fn discover_and_resolve_window(mut st: DaemonState, want_id: str) -> ResolvedWin
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { axon.core.DriverError }
+{
+    let discovered = axon.native.list_windows()
+    let resolved = sync_window_handles(mut st, discovered)
+    let .Some(found) = resolve_window_by_id(st, resolved, want_id) else {
+        fail axon.core.DriverError { code: "target_not_found", detail: want_id.clone() }
+    }
+    found
 }
 
 fn next_gen_for(mut st: DaemonState, cdp_id: str) -> u32 {
@@ -408,7 +532,7 @@ pub fn handle_control_request(mut st: DaemonState, op: u8, warm_sessions: u64) -
 
 /// Dispatch one binary IPC request frame and return an `IpcReply`.
 pub fn handle_request(mut st: DaemonState, mut pool: SessionPool, op: u8, payload: str) -> IpcReply
-    needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll }
+    needs { std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Poll }
 {
     if handle_control_request(mut st, op, pool.len()) is .Some((resp_op, msg)) {
         return if resp_op == axon.core.OP_RESP_OK {
@@ -419,18 +543,38 @@ pub fn handle_request(mut st: DaemonState, mut pool: SessionPool, op: u8, payloa
     }
 
     if op == axon.core.OP_TARGETS {
-        let discovered = axon.cdp.discover_local_targets(st.cdp_port) catch {
-            e => return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
+        let cdp_res = try axon.cdp.discover_local_targets(st.cdp_port)
+        let native_discovered = axon.native.list_windows()
+        let resolved_wins = sync_window_handles(mut st, native_discovered)
+
+        let resolved_tabs: Vec<ResolvedTarget> = []
+        let cdp_err_msg = ""
+        match cdp_res {
+            .Ok(discovered) => {
+                let (res, dead_ids) = sync_target_handles(mut st, discovered)
+                pool.evict_dead(dead_ids)
+                resolved_tabs = move res
+            }
+            .Err(e) => {
+                cdp_err_msg = "err ${e.code}: ${e.detail}\n"
+            }
         }
-        let (resolved, dead_ids) = sync_target_handles(mut st, discovered)
-        pool.evict_dead(dead_ids)
+
+        if resolved_tabs.is_empty() && resolved_wins.is_empty() && !cdp_err_msg.is_empty() {
+            return IpcReply.err_text(cdp_err_msg)
+        }
+
         let out = std.bytes.Bytes.with_capacity(256)
-        if resolved.is_empty() {
+        if resolved_tabs.is_empty() && resolved_wins.is_empty() {
             out.push_str("(no open page targets on 127.0.0.1:${st.cdp_port})\n")
         } else {
-            for i in 0..resolved.len() {
-                let r = resolved[i]
+            for i in 0..resolved_tabs.len() {
+                let r = resolved_tabs[i]
                 out.push_str("@${r.handle} \"${r.title}\" ${r.url}\n")
+            }
+            for i in 0..resolved_wins.len() {
+                let w = resolved_wins[i]
+                out.push_str("@${w.handle} \"${w.title}\" ${w.url}\n")
             }
         }
         return IpcReply.ok_text(out.to_str() ?? "")
@@ -439,6 +583,35 @@ pub fn handle_request(mut st: DaemonState, mut pool: SessionPool, op: u8, payloa
     if op == axon.core.OP_SNAP {
         let req = axon.core.SnapReq.decode(payload) catch {
             e => return IpcReply.err_text("err invalid_request: ${e.reason}\n")
+        }
+        if is_native_target_id(st, req.target_id) {
+            let win = discover_and_resolve_window(mut st, req.target_id) catch {
+                e => return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
+            }
+            let snap_key = "win:${win.native_id}"
+            let gen = next_gen_for(mut st, snap_key)
+            let cap = axon.native.capture_window_snapshot_with_map(win.native_id, gen) catch {
+                e => return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
+            }
+            cap.snap.target_id = win.handle.clone()
+
+            let focus_node = axon.core.NONE_IDX
+            if !req.focus_ref.is_empty() {
+                focus_node = axon.core.resolve_focus_ref(cap.snap, req.focus_ref)
+                if focus_node == axon.core.NONE_IDX {
+                    return IpcReply.err_text("err focus_not_found: ref ${req.focus_ref} not found in snapshot gen:${cap.snap.gen}\n")
+                }
+            }
+            let opts = axon.core.FormatOptions {
+                budget_tokens: req.budget_tokens,
+                max_list_rows: 10,
+                collapse_nav: req.collapse_nav,
+                focus_node,
+            }
+            let text = axon.core.format_snapshot_with_range(cap.snap, opts, req.range)
+            st.last_snaps.insert(snap_key.clone(), move cap.snap)
+            st.win_node_maps.insert(move snap_key, move cap.nodes)
+            return IpcReply.ok_text(text)
         }
         let target = discover_and_resolve(mut st, mut pool, req.target_id) catch {
             e => return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
@@ -482,6 +655,150 @@ pub fn handle_request(mut st: DaemonState, mut pool: SessionPool, op: u8, payloa
         }
 
         let t0 = std.sys.Clock.now()
+        if is_native_target_id(st, req.target_id) {
+            let win = discover_and_resolve_window(mut st, req.target_id) catch {
+                e => return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
+            }
+            let snap_key = "win:${win.native_id}"
+            let (prev_snap, prev_nodes) = match st.last_snaps.remove(snap_key) {
+                .Some(prev) => {
+                    let nodes = match st.win_node_maps.remove(snap_key) {
+                        .Some(nm) => nm,
+                        .None => Map.new<u64, axon.native.NodeAddr>(),
+                    }
+                    (move prev, move nodes)
+                }
+                .None => {
+                    let g = next_gen_for(mut st, snap_key)
+                    let cap = axon.native.capture_window_snapshot_with_map(win.native_id, g) catch {
+                        e => return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
+                    }
+                    cap.snap.target_id = win.handle.clone()
+                    (move cap.snap, move cap.nodes)
+                }
+            }
+
+            let total_steps = steps.len()
+            for i in 0..total_steps {
+                let step = steps[i]
+                match step {
+                    .Click { target: ref_h, force } => {
+                        let .Some(guard) = axon.core.resolve_ref(prev_snap, ref_h) else {
+                            let prev_gen = prev_snap.gen
+                            st.last_snaps.insert(snap_key.clone(), move prev_snap)
+                            st.win_node_maps.insert(snap_key.clone(), move prev_nodes)
+                            return IpcReply.err_text("err step ${i + 1}/${total_steps} (unknown_ref): ref ${ref_h} not found in snapshot gen:${prev_gen}\n")
+                        }
+                        let live_gen = current_gen_for(st, snap_key)
+                        let live_cap = axon.native.capture_window_snapshot_with_map(win.native_id, live_gen) catch {
+                            e => {
+                                st.last_snaps.insert(snap_key.clone(), move prev_snap)
+                                st.win_node_maps.insert(snap_key.clone(), move prev_nodes)
+                                return IpcReply.err_text("err step ${i + 1}/${total_steps} (${e.code}): ${e.detail}\n")
+                            }
+                        }
+                        live_cap.snap.target_id = win.handle.clone()
+                        let chk = axon.core.verify_ref(guard, live_cap.snap, force)
+                        let .Valid { node_idx, .. } = chk else {
+                            st.last_snaps.insert(snap_key.clone(), move prev_snap)
+                            st.win_node_maps.insert(snap_key.clone(), move prev_nodes)
+                            return IpcReply.err_text("${axon.core.format_ref_error(chk)}\n")
+                        }
+                        let live_h = live_cap.snap.ref_handles[node_idx.to_u64()].clone()
+                        let live_step = rewrite_step_target(step, live_h)
+                        axon.native.exec_window_step(win.native_id, live_step, live_cap.snap, live_cap.nodes) catch {
+                            e => {
+                                st.last_snaps.insert(snap_key.clone(), move prev_snap)
+                                st.win_node_maps.insert(snap_key.clone(), move prev_nodes)
+                                return IpcReply.err_text("err step ${i + 1}/${total_steps} (${e.code}): ${e.detail}\n")
+                            }
+                        }
+                    }
+                    .Fill { target: ref_h, .. } => {
+                        let .Some(guard) = axon.core.resolve_ref(prev_snap, ref_h) else {
+                            let prev_gen = prev_snap.gen
+                            st.last_snaps.insert(snap_key.clone(), move prev_snap)
+                            st.win_node_maps.insert(snap_key.clone(), move prev_nodes)
+                            return IpcReply.err_text("err step ${i + 1}/${total_steps} (unknown_ref): ref ${ref_h} not found in snapshot gen:${prev_gen}\n")
+                        }
+                        let live_gen = current_gen_for(st, snap_key)
+                        let live_cap = axon.native.capture_window_snapshot_with_map(win.native_id, live_gen) catch {
+                            e => {
+                                st.last_snaps.insert(snap_key.clone(), move prev_snap)
+                                st.win_node_maps.insert(snap_key.clone(), move prev_nodes)
+                                return IpcReply.err_text("err step ${i + 1}/${total_steps} (${e.code}): ${e.detail}\n")
+                            }
+                        }
+                        live_cap.snap.target_id = win.handle.clone()
+                        let chk = axon.core.verify_ref(guard, live_cap.snap, false)
+                        let .Valid { node_idx, .. } = chk else {
+                            st.last_snaps.insert(snap_key.clone(), move prev_snap)
+                            st.win_node_maps.insert(snap_key.clone(), move prev_nodes)
+                            return IpcReply.err_text("${axon.core.format_ref_error(chk)}\n")
+                        }
+                        let live_h = live_cap.snap.ref_handles[node_idx.to_u64()].clone()
+                        let live_step = rewrite_step_target(step, live_h)
+                        axon.native.exec_window_step(win.native_id, live_step, live_cap.snap, live_cap.nodes) catch {
+                            e => {
+                                st.last_snaps.insert(snap_key.clone(), move prev_snap)
+                                st.win_node_maps.insert(snap_key.clone(), move prev_nodes)
+                                return IpcReply.err_text("err step ${i + 1}/${total_steps} (${e.code}): ${e.detail}\n")
+                            }
+                        }
+                    }
+                    .IfPresentClick { target: ref_h } => {
+                        if axon.core.resolve_ref(prev_snap, ref_h) is .Some(guard) {
+                            let live_gen = current_gen_for(st, snap_key)
+                            if (try axon.native.capture_window_snapshot_with_map(win.native_id, live_gen)) is .Ok(live_cap) {
+                                live_cap.snap.target_id = win.handle.clone()
+                                if axon.core.verify_ref(guard, live_cap.snap, false) is .Valid { node_idx, .. } {
+                                    let live_h = live_cap.snap.ref_handles[node_idx.to_u64()].clone()
+                                    let live_step = axon.core.Step.Click { target: live_h, force: false }
+                                    axon.native.exec_window_step(win.native_id, live_step, live_cap.snap, live_cap.nodes) catch {
+                                        e => {
+                                            st.last_snaps.insert(snap_key.clone(), move prev_snap)
+                                            st.win_node_maps.insert(snap_key.clone(), move prev_nodes)
+                                            return IpcReply.err_text("err step ${i + 1}/${total_steps} (${e.code}): ${e.detail}\n")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        axon.native.exec_window_step(win.native_id, step, prev_snap, prev_nodes) catch {
+                            e => {
+                                st.last_snaps.insert(snap_key.clone(), move prev_snap)
+                                st.win_node_maps.insert(snap_key.clone(), move prev_nodes)
+                                return IpcReply.err_text("err step ${i + 1}/${total_steps} (${e.code}): ${e.detail}\n")
+                            }
+                        }
+                    }
+                }
+            }
+
+            let gen2 = next_gen_for(mut st, snap_key)
+            let next_cap = axon.native.capture_window_snapshot_with_map(win.native_id, gen2) catch {
+                e => {
+                    st.last_snaps.insert(snap_key.clone(), move prev_snap)
+                    st.win_node_maps.insert(snap_key.clone(), move prev_nodes)
+                    return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
+                }
+            }
+            next_cap.snap.target_id = win.handle.clone()
+            let diff = axon.core.diff_snapshots(prev_snap, next_cap.snap)
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            let rendered = axon.core.format_delta(
+                "do (${total_steps}/${total_steps})",
+                elapsed_ms,
+                diff,
+                [],
+                25,
+            )
+            st.last_snaps.insert(snap_key.clone(), move next_cap.snap)
+            st.win_node_maps.insert(move snap_key, move next_cap.nodes)
+            return IpcReply.ok_text(rendered)
+        }
         let target = discover_and_resolve(mut st, mut pool, req.target_id) catch {
             e => return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
         }
@@ -709,6 +1026,9 @@ pub fn handle_request(mut st: DaemonState, mut pool: SessionPool, op: u8, payloa
         let req = axon.core.ShotReq.decode(payload) catch {
             e => return IpcReply.err_text("err invalid_request: ${e.reason}\n")
         }
+        if is_native_target_id(st, req.target_id) {
+            return IpcReply.err_text("err unsupported_native_op: 'shot' is only supported on browser @tab targets\n")
+        }
         let target = discover_and_resolve(mut st, mut pool, req.target_id) catch {
             e => return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
         }
@@ -752,6 +1072,9 @@ pub fn handle_request(mut st: DaemonState, mut pool: SessionPool, op: u8, payloa
     if op == axon.core.OP_EVAL {
         let req = axon.core.EvalReq.decode(payload) catch {
             e => return IpcReply.err_text("err invalid_request: ${e.reason}\n")
+        }
+        if is_native_target_id(st, req.target_id) {
+            return IpcReply.err_text("err unsupported_native_op: 'eval' is only supported on browser @tab targets\n")
         }
         let target = discover_and_resolve(mut st, mut pool, req.target_id) catch {
             e => return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
@@ -797,6 +1120,31 @@ pub fn handle_request(mut st: DaemonState, mut pool: SessionPool, op: u8, payloa
     if op == axon.core.OP_WATCH {
         let req = axon.core.WatchReq.decode(payload) catch {
             e => return IpcReply.err_text("err invalid_request: ${e.reason}\n")
+        }
+        if is_native_target_id(st, req.target_id) {
+            let win = discover_and_resolve_window(mut st, req.target_id) catch {
+                e => return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
+            }
+            let t0 = std.sys.Clock.now()
+            let snap_key = "win:${win.native_id}"
+            if st.last_snaps.remove(snap_key) is .Some(prev) {
+                let g = next_gen_for(mut st, snap_key)
+                if (try axon.native.capture_window_snapshot_with_map(win.native_id, g)) is .Ok(cur_cap) {
+                    cur_cap.snap.target_id = win.handle.clone()
+                    let diff = axon.core.diff_snapshots(prev, cur_cap.snap)
+                    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+                    st.last_snaps.insert(snap_key.clone(), move cur_cap.snap)
+                    st.win_node_maps.insert(move snap_key, move cur_cap.nodes)
+                    if !diff.entries.is_empty() {
+                        return IpcReply.ok_text(axon.core.format_delta("watch", elapsed_ms, diff, [], 25))
+                    }
+                    return IpcReply.ok_text("= no events (${elapsed_ms}ms)\n")
+                } else {
+                    st.last_snaps.insert(snap_key.clone(), move prev)
+                }
+            }
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            return IpcReply.ok_text("= no events (${elapsed_ms}ms)\n")
         }
         let target = discover_and_resolve(mut st, mut pool, req.target_id) catch {
             e => return IpcReply.err_text("err ${e.code}: ${e.detail}\n")
@@ -976,7 +1324,7 @@ fn send_ipc_reply_timeout(fd: std.os.Fd, reply: IpcReply, timeout_ms: u64)
 }
 
 fn handle_client_conn(mut st: DaemonState, mut pool: SessionPool, move conn: std.os.Fd)
-    needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Stdio }
+    needs { std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Stdio }
 {
     defer std.sys.Net.close_quiet(move conn)
     std.sys.Net.set_nonblocking(conn, true) catch {
@@ -1229,4 +1577,32 @@ test "telemetry filter matches kind and message case-insensitively" {
 
     let all = filter_telemetry(evs, "")
     assert all.len() == 2
+}
+
+test "stable native win handles survive reordering and closing without shifting" {
+    let st = DaemonState.new(9222u16)
+    let w1: Vec<axon.core.TargetInfo> = [
+        axon.core.TargetInfo { id: ":1.10:/org/a11y/atspi/accessible/1", kind: "win", title: "Calc", url: "atspi://calc" },
+        axon.core.TargetInfo { id: ":1.11:/org/a11y/atspi/accessible/2", kind: "win", title: "Notes", url: "atspi://notes" },
+    ]
+    let res1 = sync_window_handles(mut st, w1)
+    assert res1.len() == 2
+    assert res1[0].handle == "win:1"
+    assert res1[1].handle == "win:2"
+    assert is_native_target_id(st, "@win:1")
+    assert !is_native_target_id(st, "@tab:1")
+
+    // Close Calc, reorder Notes first, open Terminal -> Notes stays win:2, Terminal gets win:3.
+    let w2: Vec<axon.core.TargetInfo> = [
+        axon.core.TargetInfo { id: ":1.12:/org/a11y/atspi/accessible/3", kind: "win", title: "Term", url: "atspi://term" },
+        axon.core.TargetInfo { id: ":1.11:/org/a11y/atspi/accessible/2", kind: "win", title: "Notes", url: "atspi://notes" },
+    ]
+    let res2 = sync_window_handles(mut st, w2)
+    assert res2.len() == 2
+    assert res2[0].handle == "win:3"
+    assert res2[1].handle == "win:2"
+
+    let .Some(found_notes) = resolve_window_by_id(st, res2, "@win:2") else { assert false; return }
+    assert found_notes.title == "Notes"
+    assert resolve_window_by_id(st, res2, "@win:1") is .None
 }
