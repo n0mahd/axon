@@ -3,9 +3,9 @@ namespace axon.cdp
 /// Single-RTT isolated-world DOM collector.
 /// Runs inside a page's isolated execution context (zero page globals leaked),
 /// prunes invisible/decorative wrappers in-browser, computes viewport intersection +
-/// hit-test occlusion + row keys, and returns one compact flat JSON object:
+/// two-pass hit-test occlusion with exact `blockerIdx` + row keys, and returns one compact flat JSON object:
 ///   {"t":title,"u":url,"vw":w,"vh":h,"sy":scrollY,"sm":scrollMax,"n":[
-///     [parentIdx, roleCode, flagsMask, x, y, w, h, id, name, val, rowKey], ...
+///     [parentIdx, roleCode, flagsMask, x, y, w, h, id, name, val, rowKey, blockerIdx], ...
 ///   ]}
 pub fn collector_js() -> str {
     r#"(() => {
@@ -13,15 +13,17 @@ pub fn collector_js() -> str {
   const sy = Math.round(window.scrollY || 0);
   const sm = Math.max(0, Math.round((document.documentElement.scrollHeight || 0) - vh));
   if (!window.__ax_ids) { window.__ax_ids = new WeakMap(); window.__ax_seq = 10; }
+  window.__ax_by_id = new Map();
   const idOf = el => {
     let id = window.__ax_ids.get(el);
     if (!id) { id = ++window.__ax_seq; window.__ax_ids.set(el, id); }
+    window.__ax_by_id.set(id, el);
     return id;
   };
   const roleOf = el => {
     const ar = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
     const t = el.tagName;
-    if (ar === 'dialog' || t === 'DIALOG') return 13;
+    if (ar === 'dialog' || t === 'DIALOG' || (el.getAttribute && el.getAttribute('aria-modal') === 'true')) return 13;
     if (ar === 'alert' || ar === 'status') return 14;
     if (ar === 'navigation' || t === 'NAV') return 1;
     if (ar === 'main' || t === 'MAIN') return 2;
@@ -42,7 +44,7 @@ pub fn collector_js() -> str {
   const textOf = el => {
     const lbl = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('alt') || el.getAttribute('title'));
     if (lbl) return lbl.trim().slice(0, 160);
-    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
       const l = el.labels && el.labels[0];
       return l ? l.innerText.trim().slice(0, 160) : (el.name || '');
     }
@@ -52,9 +54,10 @@ pub fn collector_js() -> str {
     if (!s && (el.tagName === 'BUTTON' || el.tagName === 'A')) s = (el.innerText || '').replace(/\s+/g, ' ').trim();
     return s.slice(0, 160);
   };
-  const nodes = [[-1, 0, 129, 0, 0, vw, vh, 1, '', '', '']];
-  const idxMap = new WeakMap();
-  idxMap.set(document.body, 0);
+  const nodes = [[-1, 0, 129, 0, 0, vw, vh, 1, '', '', '', -1]];
+  const elToIdx = new WeakMap();
+  const checkQueue = [];
+  if (document.body) elToIdx.set(document.body, 0);
   const rowKeyOf = el => {
     const row = el.closest && el.closest('tr, [role="row"], li');
     if (!row || row === el) return '';
@@ -72,7 +75,7 @@ pub fn collector_js() -> str {
     const val = (el.value !== undefined && typeof el.value === 'string') ? el.value.slice(0, 160) : '';
     const interactive = role >= 8 && role <= 12;
     const hasArea = r.width > 0.5 && r.height > 0.5;
-    if (!hasArea && role !== 7 && role !== 2 && role !== 1 && role !== 5) return;
+    if (!hasArea && role !== 7 && role !== 2 && role !== 1 && role !== 5 && role !== 13) return;
     const keep = role !== 18 || name.length > 0;
     let myIdx = pIdx;
     if (keep) {
@@ -85,22 +88,58 @@ pub fn collector_js() -> str {
       const inVp = r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
       if (inVp) flags |= 128;
       if (el.getAttribute('aria-current')) flags |= 256;
-      if (interactive && inVp && hasArea) {
-        const cx = Math.min(vw - 1, Math.max(0, r.left + r.width / 2));
-        const cy = Math.min(vh - 1, Math.max(0, r.top + r.height / 2));
-        const hit = document.elementFromPoint(cx, cy);
-        if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) flags |= 64;
-      }
       myIdx = nodes.length;
       nodes.push([
         pIdx, role === 18 ? 16 : role, flags,
         Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height),
-        idOf(el), name, val, rowKeyOf(el)
+        idOf(el), name, val, rowKeyOf(el), -1
       ]);
+      elToIdx.set(el, myIdx);
+      if (interactive && inVp && hasArea) {
+        checkQueue.push([myIdx, el, r]);
+      }
     }
     for (let c = el.firstElementChild; c; c = c.nextElementSibling) walk(c, myIdx);
   };
   if (document.body) walk(document.body, 0);
+
+  // Second pass: hit-test interactive in-viewport elements now that all nodes (including
+  // later-in-DOM modals/overlays) are indexed in elToIdx.
+  const findBlockerIdx = hit => {
+    let cur = hit;
+    let fallback = -1;
+    while (cur && cur.nodeType === 1 && cur !== document.body) {
+      const idx = elToIdx.get(cur);
+      if (idx !== undefined && idx > 0) {
+        const rCode = nodes[idx][1];
+        if (rCode === 13 || rCode === 14 || (rCode >= 8 && rCode <= 12)) return idx;
+        if (fallback < 0) fallback = idx;
+      }
+      cur = cur.parentElement;
+    }
+    // If hit is an unlabeled backdrop wrapping a dialog/alert, attribute occlusion to that dialog.
+    if (hit && hit.querySelector) {
+      const dlg = hit.querySelector('[role="dialog"], dialog, [aria-modal="true"], [role="alert"]');
+      if (dlg) {
+        const dIdx = elToIdx.get(dlg);
+        if (dIdx !== undefined && dIdx > 0) return dIdx;
+      }
+    }
+    return fallback;
+  };
+  for (let k = 0; k < checkQueue.length; k++) {
+    const [idx, el, r] = checkQueue[k];
+    const cx = Math.min(vw - 1, Math.max(0, r.left + r.width / 2));
+    const cy = Math.min(vh - 1, Math.max(0, r.top + r.height / 2));
+    const hit = document.elementFromPoint(cx, cy);
+    if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+      nodes[idx][2] |= 64; // FLAG_OCCLUDED
+      const bIdx = findBlockerIdx(hit);
+      if (bIdx > 0 && bIdx !== idx) {
+        nodes[idx][11] = bIdx;
+      }
+    }
+  }
   return JSON.stringify({ t: document.title || '', u: location.href || '', vw, vh, sy, sm, n: nodes });
 })()"#
 }
@@ -115,4 +154,24 @@ pub fn zero_anim_js() -> str {
   (document.head || document.documentElement).appendChild(s);
   return 'ok';
 })()"#
+}
+
+/// Isolated-world JS to focus, clear existing value, and set new value on an input/textarea/contentEditable,
+/// firing `input` and `change` events (compatible with React/Vue controlled inputs and vanilla forms).
+pub fn fill_element_js(backend_id: u64, cx: i32, cy: i32, value: str) -> str {
+    let val_json = std.json.encode(value)
+    "(() => {\n  const el = (window.__ax_by_id && window.__ax_by_id.get(${backend_id})) || document.elementFromPoint(${cx}, ${cy});\n  if (!el) return 'ERR:element not found';\n  el.focus();\n  if (el.isContentEditable) {\n    el.textContent = ${val_json};\n    el.dispatchEvent(new Event('input', { bubbles: true }));\n    return 'OK';\n  }\n  const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;\n  const desc = Object.getOwnPropertyDescriptor(proto, 'value');\n  if (desc && desc.set) { desc.set.call(el, ''); } else { el.value = ''; }\n  el.dispatchEvent(new Event('input', { bubbles: true }));\n  if (desc && desc.set) { desc.set.call(el, ${val_json}); } else { el.value = ${val_json}; }\n  el.dispatchEvent(new Event('input', { bubbles: true }));\n  el.dispatchEvent(new Event('change', { bubbles: true }));\n  return 'OK';\n})()"
+}
+
+/// Isolated-world JS to select an option on a `<select>` element by option `value` or visible `textContent`,
+/// dispatching `input` + `change` events and failing fast if the option does not exist.
+pub fn select_option_js(backend_id: u64, cx: i32, cy: i32, target_val: str) -> str {
+    let val_json = std.json.encode(target_val)
+    "(() => {\n  let el = (window.__ax_by_id && window.__ax_by_id.get(${backend_id})) || document.elementFromPoint(${cx}, ${cy});\n  if (el && el.tagName !== 'SELECT' && el.closest) el = el.closest('select');\n  if (!el || el.tagName !== 'SELECT') return 'ERR:target is not a <select> element';\n  const want = ${val_json};\n  const opts = Array.from(el.options || []);\n  const found = opts.find(o => o.value === want || (o.textContent || '').trim() === want);\n  if (!found) return 'ERR:option not found: ' + want;\n  el.focus();\n  el.value = found.value;\n  found.selected = true;\n  el.dispatchEvent(new Event('input', { bubbles: true }));\n  el.dispatchEvent(new Event('change', { bubbles: true }));\n  return 'OK';\n})()"
+}
+
+/// Isolated-world JS predicate checking whether `needle` appears in visible page text.
+pub fn wait_text_js(needle: str) -> str {
+    let needle_json = std.json.encode(needle)
+    "(() => {\n  const txt = (document.body && (document.body.innerText || document.body.textContent)) || '';\n  return txt.includes(${needle_json}) ? 'FOUND' : 'MISS';\n})()"
 }

@@ -25,6 +25,97 @@ test "websocket client frame encode and decode round-trips small and extended pa
     assert dec_big.payload.len() == 200
 }
 
+test "RFC 6455 fragmented frames reassemble across continuation frames and interleaved pings" {
+    let mask: [u8; 4] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+    let f1 = encode_ws_client_frame_fin(false, WS_OP_TEXT, std.bytes.of_str("{\"id\":7,").view_of(), mask)
+    let ping = encode_ws_client_frame_fin(true, WS_OP_PING, std.bytes.of_str("hb").view_of(), mask)
+    let f2 = encode_ws_client_frame_fin(false, WS_OP_CONT, std.bytes.of_str("\"result\":").view_of(), mask)
+    let f3 = encode_ws_client_frame_fin(true, WS_OP_CONT, std.bytes.of_str("{\"ok\":true}}").view_of(), mask)
+
+    let re = WsReassembler.new()
+    let .Some(d1) = try_decode_ws_frame(f1.view_of())? else { assert false; return }
+    assert !d1.fin
+    let r1 = re.feed(move d1)?
+    assert r1 is .None
+    assert re.active
+
+    // Interleaved Ping control frame returns immediately without disturbing fragment buffer.
+    let .Some(dp) = try_decode_ws_frame(ping.view_of())? else { assert false; return }
+    let .Some(mp) = re.feed(move dp)? else { assert false; return }
+    assert mp.opcode == WS_OP_PING
+    assert (std.text.from_utf8(mp.payload)?) == "hb"
+    assert re.active
+
+    let .Some(d2) = try_decode_ws_frame(f2.view_of())? else { assert false; return }
+    let r2 = re.feed(move d2)?
+    assert r2 is .None
+
+    let .Some(d3) = try_decode_ws_frame(f3.view_of())? else { assert false; return }
+    let .Some(full) = re.feed(move d3)? else { assert false; return }
+    assert !re.active
+    assert full.opcode == WS_OP_TEXT
+    assert (std.text.from_utf8(full.payload)?) == "{\"id\":7,\"result\":{\"ok\":true}}"
+
+    // Stray continuation frame without an initial fragment must fail fast.
+    let stray = encode_ws_client_frame_fin(true, WS_OP_CONT, std.bytes.of_str("bad").view_of(), mask)
+    let .Some(ds) = try_decode_ws_frame(stray.view_of())? else { assert false; return }
+    assert (try re.feed(move ds)) is .Err(_)
+
+    // Fragmented control frame violates RFC 6455 and must fail fast.
+    let bad_ctrl = encode_ws_client_frame_fin(false, WS_OP_PING, std.bytes.of_str("x").view_of(), mask)
+    let .Some(dc) = try_decode_ws_frame(bad_ctrl.view_of())? else { assert false; return }
+    assert (try re.feed(move dc)) is .Err(_)
+}
+
+test "Sec-WebSocket-Accept matches RFC 6455 vector and handshake rejects bad accept or status" {
+    // Official RFC 6455 §1.3 test vector.
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let accept = compute_ws_accept(key)
+    assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let ok_hdr = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert (try verify_ws_handshake_response(ok_hdr, key)) is .Ok(_)
+
+    // Case-insensitive header names/values must also pass.
+    let ci_hdr = "HTTP/1.1 101 Switching Protocols\r\nupgrade: WebSocket\r\nconnection: keep-alive, Upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert (try verify_ws_handshake_response(ci_hdr, key)) is .Ok(_)
+
+    // Wrong Sec-WebSocket-Accept must fail.
+    let bad_accept = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    assert (try verify_ws_handshake_response(bad_accept, key)) is .Err(_)
+
+    // Non-101 status must fail.
+    let bad_status = "HTTP/1.1 403 Forbidden\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert (try verify_ws_handshake_response(bad_status, key)) is .Err(_)
+}
+
+test "WebSocket close reason and CDP JSON-RPC error decoding" {
+    let close_bytes: Vec<u8> = [0x03u8, 0xE8u8, 'b', 'y', 'e']
+    assert decode_ws_close_reason(close_bytes.view_of()) == "code 1000: bye"
+    let empty_bytes: Vec<u8> = []
+    assert decode_ws_close_reason(empty_bytes.view_of()) == "no close code"
+
+    let ok_msg = r#"{"id":4,"result":{"frameId":"F1"}}"#
+    assert parse_cdp_error(ok_msg) is .None
+
+    let err_msg = r#"{"id":5,"error":{"code":-32000,"message":"Cannot find context with specified id","data":"ctx=9"}}"#
+    let .Some(cerr) = parse_cdp_error(err_msg) else { assert false; return }
+    assert cerr.code == -32000i64
+    assert cerr.message == "Cannot find context with specified id"
+    assert cerr.data == "ctx=9"
+}
+
+test "parse_http_content_length extracts Content-Length case-insensitively" {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\nContent-Length: 412"
+    assert parse_http_content_length(hdr) == .Some(412u64)
+
+    let lower = "HTTP/1.1 200 OK\r\ncontent-length: 0"
+    assert parse_http_content_length(lower) == .Some(0u64)
+
+    let missing = "HTTP/1.1 200 OK\r\nConnection: close"
+    assert parse_http_content_length(missing) is .None
+}
+
 test "parse /json/list filters to page targets and extracts ws paths" {
     let body = r#"[
       {"type":"service_worker","title":"sw","url":"https://a.com/sw.js","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/sw/1"},
@@ -39,13 +130,13 @@ test "parse /json/list filters to page targets and extracts ws paths" {
 
 test "1-RTT flat wire snapshot decodes directly into SoA Snapshot and Merkle-diffs cleanly" {
     let wire1 = r#"{"t":"Demo","u":"https://demo.local","vw":1280,"vh":800,"sy":0,"sm":500,"n":[
-      [-1,0,129,0,0,1280,800,1,"","",""],
-      [0,8,131,10,20,100,32,11,"Save","",""]
+      [-1,0,129,0,0,1280,800,1,"","","",-1],
+      [0,8,131,10,20,100,32,11,"Save","","",-1]
     ]}"#
     let wire2 = r#"{"t":"Demo","u":"https://demo.local","vw":1280,"vh":800,"sy":0,"sm":500,"n":[
-      [-1,0,129,0,0,1280,800,1,"","",""],
-      [0,8,131,10,20,100,32,11,"Save","",""],
-      [0,14,129,10,60,200,30,12,"Saved!","",""]
+      [-1,0,129,0,0,1280,800,1,"","","",-1],
+      [0,8,131,10,20,100,32,11,"Save","","",-1],
+      [0,14,129,10,60,200,30,12,"Saved!","","",-1]
     ]}"#
     let s1 = decode_flat_wire_snapshot("tab:1", 1u32, wire1)?
     let s2 = decode_flat_wire_snapshot("tab:1", 2u32, wire2)?
@@ -58,11 +149,51 @@ test "1-RTT flat wire snapshot decodes directly into SoA Snapshot and Merkle-dif
     assert rendered.contains("+ alert @m1 \"Saved!\"")
 }
 
-test "passive CDP telemetry extracts exceptions, network failures, and dialogs" {
+test "flat wire snapshot decodes blocker_idx so verify_ref reports exact blocking @ref" {
+    // Button @b1 (idx 1) is occluded by a later-in-DOM dialog @d1 (idx 2).
+    let wire = r#"{"t":"Modal","u":"https://demo.local","vw":1280,"vh":800,"sy":0,"sm":0,"n":[
+      [-1,0,129,0,0,1280,800,1,"","","",-1],
+      [0,8,195,100,100,120,40,11,"Submit","","",2],
+      [0,13,129,50,50,400,300,12,"Cookie Consent","","",-1]
+    ]}"#
+    let snap = decode_flat_wire_snapshot("tab:1", 1u32, wire)?
+    assert snap.blocker_idx[1] == 2u32
+
+    let .Some(guard) = axon.core.resolve_ref(snap, "@b1") else { assert false; return }
+    let chk = axon.core.verify_ref(guard, snap, false)
+    let err = axon.core.format_ref_error(chk)
+    assert err.contains("occluded @b1")
+    assert err.contains("blocked by @d1")
+    assert err.contains("Cookie Consent")
+}
+
+test "passive CDP telemetry extracts exceptions, console errors, network failures, HTTP >=400, and dialogs" {
+    let ex_ev = r#"{"method":"Runtime.exceptionThrown","params":{"exceptionDetails":{"text":"Uncaught","exception":{"description":"TypeError: x is not a function"}}}}"#
+    let .Some(t0) = extract_cdp_telemetry(ex_ev) else { assert false; return }
+    assert t0.kind == "js.exception"
+    assert t0.message == "TypeError: x is not a function"
+
+    let con_err = r#"{"method":"Runtime.consoleAPICalled","params":{"type":"error","args":[{"value":"API failed"},{"value":"500"}]}}"#
+    let .Some(tc) = extract_cdp_telemetry(con_err) else { assert false; return }
+    assert tc.kind == "console.error"
+    assert tc.message == "API failed 500"
+
+    // Non-error console.log should be ignored.
+    let con_log = r#"{"method":"Runtime.consoleAPICalled","params":{"type":"log","args":[{"value":"hello"}]}}"#
+    assert extract_cdp_telemetry(con_log) is .None
+
     let net_ev = r#"{"method":"Network.loadingFailed","params":{"errorText":"net::ERR_CONNECTION_REFUSED"}}"#
     let .Some(t1) = extract_cdp_telemetry(net_ev) else { assert false; return }
     assert t1.kind == "net.fail"
     assert t1.message == "net::ERR_CONNECTION_REFUSED"
+
+    let http_err = r#"{"method":"Network.responseReceived","params":{"response":{"status":503,"url":"https://api.local/v1"}}}"#
+    let .Some(th) = extract_cdp_telemetry(http_err) else { assert false; return }
+    assert th.kind == "net.http"
+    assert th.message == "503 https://api.local/v1"
+
+    let http_ok = r#"{"method":"Network.responseReceived","params":{"response":{"status":200,"url":"https://api.local/ok"}}}"#
+    assert extract_cdp_telemetry(http_ok) is .None
 
     let dlg_ev = r#"{"method":"Page.javascriptDialogOpening","params":{"message":"Delete project?"}}"#
     let .Some(t2) = extract_cdp_telemetry(dlg_ev) else { assert false; return }
