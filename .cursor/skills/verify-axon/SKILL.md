@@ -9,6 +9,17 @@ Use this skill to drive the real compiled `dist/axon` and `dist/axond` binaries 
 
 Read [features/README.md](./features/README.md) before driving a feature, then follow the matching feature recipe under `features/`.
 
+## Quick Full-Suite Verification (`run-suite`)
+
+Run the complete one-command end-to-end verification suite across all 5 mapped features (`launch` -> `doctor` -> Journeys 1–5 -> PID-exact `cleanup` via `trap`, preserving all evidence):
+
+```sh
+RUN_ID=my-run .cursor/skills/verify-axon/scripts/verify-axon.sh run-suite
+# or: .cursor/skills/verify-axon/scripts/verify-axon.sh run-suite [--run-id <id>] [--rebuild]
+```
+
+`run-suite` fails non-zero immediately if any assertion fails, cleans up all spawned PIDs (including the isolated auto-spawned daemon in Journey 5) on exit or failure, and preserves `transcript.log`, `summary.txt`, `modal-occluded.png`, `final-workbench.png`, and per-step `.txt` logs under `$HOME/.cache/axon-verify/$RUN_ID/evidence/`.
+
 ## Launch
 
 Start a fresh, isolated verification stack (auto-builds `dist/axon` and `dist/axond` if missing or stale, allocates ephemeral free localhost ports for the fixture HTTP server and headless Chromium CDP, creates a disk-backed run directory under `$HOME/.cache/axon-verify/$RUN_ID`, and binds `axond` to a `0600` Unix socket):
@@ -52,13 +63,16 @@ Drive the compiled `dist/axon` binary through the `cli` wrapper so every command
 ```
 
 Core commands supported by `dist/axon`:
-- `ping` — verify daemon liveness and bound CDP port.
+- `ping` — verify daemon liveness, bound CDP port, and active warm session count.
 - `targets` — discover warm browser tabs (`@tab:1`, `@tab:2`, ...).
-- `snap <target> [--budget N] [--collapse-nav]` — capture a token-budgeted SoA semantic outline with guarded `@refs` (`@b1`, `@i1`, `@a1`, `@s1`, `@c1`).
-- `do <target> <step1> [step2 ...]` — execute batched steps (`goto`, `click [--force]`, `fill`, `select`, `press`, `scroll`, `if @ref click`, `wait "<text>" [--timeout ms]`) and return the Merkle `+ / - / ~` delta plus passive telemetry.
+- `snap <target> [--budget N] [--collapse-nav] [--focus @ref] [--range start:end]` — capture a token-budgeted SoA semantic outline with guarded `@refs` (`@b1`, `@i1`, `@a1`, `@s1`, `@c1`, `@d1`, `@l1`).
+- `do <target> <step1> [step2 ...]` — execute batched steps (`goto`, `click [--force]`, `fill`, `select`, `press`, `scroll`, `if @ref click`, `wait "<text>" [--timeout ms]`) and return the Merkle `+ / - / ~` delta plus passive telemetry (`! js.exception`, `! net.http`).
+- `shot <target> [--out <path>] [--full-page] [--focus @ref]` — capture a real Chromium PNG screenshot via `axond`.
+- `eval <target> "<expr>"` — evaluate a JavaScript expression in the target tab.
+- `watch <target> [--timeout <ms>] [--filter <pattern>]` — stream or poll passive telemetry events.
 - `shutdown` — stop `axond` cleanly (normally invoked by `cleanup`).
 
-Optional visual proof via real Chromium CDP screenshot:
+Optional direct CDP screenshot helper (bypasses `axond` if debugging the daemon):
 
 ```sh
 .cursor/skills/verify-axon/scripts/verify-axon.sh capture-cdp-shot [--run-id <id>] <filename.png>
@@ -70,8 +84,9 @@ Relative paths are saved under `$EVIDENCE_DIR/<filename.png>`.
 
 Every verification run writes proof artifacts to `$HOME/.cache/axon-verify/$RUN_ID/evidence/`:
 - `transcript.log` — append-only chronological log of every `verify-axon.sh cli` call with UTC timestamp, exact command, exit code, stdout, and stderr.
+- `summary.txt` — high-level 5/5 journey summary written by `run-suite`.
 - `<label>.txt` — optional per-step capture created whenever `--label <name>` is passed to `cli`.
-- `<name>.png` — real headless Chromium screenshots captured via `capture-cdp-shot`.
+- `<name>.png` — real headless Chromium screenshots captured via `axon shot` or `capture-cdp-shot` (e.g. `modal-occluded.png`, `final-workbench.png`).
 
 **Proof standards:**
 - Exercise the real compiled `dist/axon` and `dist/axond` binaries over the `0600` Unix socket against real headless Chromium — never claim runtime proof from `FakeDriver` unit tests alone.
@@ -99,8 +114,8 @@ Verify after cleanup that the recorded PIDs are dead and the evidence files rema
 
 All scripts live under `.cursor/skills/verify-axon/scripts/` and are executable:
 
-- [`scripts/verify-axon.sh`](./scripts/verify-axon.sh) — main harness entrypoint (`launch`, `doctor`, `cli`, `capture-cdp-shot`, `cleanup`).
+- [`scripts/verify-axon.sh`](./scripts/verify-axon.sh) — main harness entrypoint (`launch`, `doctor`, `cli`, `capture-cdp-shot`, `cleanup`, `run-suite`).
 - [`scripts/fixture-server.py`](./scripts/fixture-server.py) — zero-dependency Python 3 local HTTP server serving the multi-state `Axon Verification Workbench` fixture app (`/`, `/health`, `/api/fail`, `/api/slow`).
 - [`scripts/cdp-shot.py`](./scripts/cdp-shot.py) — zero-dependency Python 3 RFC 6455 WebSocket helper calling CDP `Page.captureScreenshot` on the isolated Chromium port.
 
-To keep the feature map honest as `axon` evolves (e.g. when `--range`, `--focus`, `shot`, `eval`, settle polling, or passive telemetry land), run `/maintain-verification-skill`.
+To keep the feature map honest as `axon` evolves, run `/maintain-verification-skill`.

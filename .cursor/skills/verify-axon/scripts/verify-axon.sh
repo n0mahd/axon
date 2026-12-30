@@ -9,6 +9,7 @@ set -euo pipefail
 #   cli [--run-id <id>] [--label <name>] -- <axon args...>
 #   capture-cdp-shot [--run-id <id>] <out.png>
 #   cleanup [--run-id <id>]
+#   run-suite [--run-id <id>] [--rebuild]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
@@ -426,8 +427,344 @@ cmd_cleanup() {
   ls -la "$EVIDENCE_DIR"
 }
 
+extract_ref() {
+  local snap_text="$1"
+  local pattern="$2"
+  python3 -c '
+import re, sys
+text, pat = sys.argv[1], sys.argv[2]
+m = re.search(pat, text)
+if not m:
+    sys.exit(1)
+print(m.group(1))
+' "$snap_text" "$pattern"
+}
+
+verify_png() {
+  local path="$1"
+  local min_bytes="${2:-10000}"
+  python3 -c '
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+min_b = int(sys.argv[2])
+if not p.is_file():
+    sys.exit(f"missing PNG: {p}")
+data = p.read_bytes()
+if len(data) < min_b:
+    sys.exit(f"PNG too small ({len(data)} < {min_b} bytes): {p}")
+if data[:8] != b"\x89PNG\r\n\x1a\n":
+    sys.exit(f"invalid PNG magic header: {p}")
+print(f"PNG OK: {p} ({len(data)} bytes)")
+' "$path" "$min_bytes"
+}
+
+assert_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local ctx="$3"
+  if [[ "$haystack" != *"$needle"* ]]; then
+    echo "verify-axon: ASSERT FAILED [$ctx]: expected substring '$needle' not found" >&2
+    echo "--- actual output ---" >&2
+    echo "$haystack" >&2
+    return 1
+  fi
+}
+
+assert_not_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local ctx="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    echo "verify-axon: ASSERT FAILED [$ctx]: unexpected substring '$needle' found" >&2
+    echo "--- actual output ---" >&2
+    echo "$haystack" >&2
+    return 1
+  fi
+}
+
+SUITE_LAUNCHED="0"
+SUITE_RUN_ID=""
+SUITE_AUTOSPAWN_PID=""
+SUITE_AUTOSPAWN_SOCK=""
+SUITE_STATUS="FAIL"
+
+suite_cleanup() {
+  local exit_rc=$?
+  set +e
+  if [[ -n "${SUITE_AUTOSPAWN_PID:-}" ]]; then
+    kill_exact_pid "$SUITE_AUTOSPAWN_PID" "axond-autospawn"
+  fi
+  if [[ -n "${SUITE_AUTOSPAWN_SOCK:-}" ]]; then
+    rm -f "$SUITE_AUTOSPAWN_SOCK"
+  fi
+  if [[ "${SUITE_LAUNCHED:-0}" == "1" && -n "${SUITE_RUN_ID:-}" ]]; then
+    cmd_cleanup --run-id "$SUITE_RUN_ID"
+  fi
+  if [[ "${SUITE_STATUS:-FAIL}" == "PASS" && "$exit_rc" -eq 0 ]]; then
+    echo "SUITE PASS run_id=${SUITE_RUN_ID:-unknown}"
+  else
+    echo "SUITE FAIL run_id=${SUITE_RUN_ID:-unknown} (exit=$exit_rc)" >&2
+  fi
+  exit "$exit_rc"
+}
+
+cmd_run_suite() {
+  local run_id="${RUN_ID:-${AXON_VERIFY_RUN_ID:-}}"
+  local force_rebuild="0"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --run-id) run_id="$2"; shift 2 ;;
+      --rebuild) force_rebuild="1"; shift ;;
+      *) die "run-suite: unknown argument: $1" ;;
+    esac
+  done
+
+  if [[ -z "$run_id" ]]; then
+    run_id="suite-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
+  fi
+
+  SUITE_RUN_ID="$run_id"
+  SUITE_LAUNCHED="0"
+  SUITE_AUTOSPAWN_PID=""
+  SUITE_AUTOSPAWN_SOCK=""
+  SUITE_STATUS="FAIL"
+  trap suite_cleanup EXIT
+
+  local launch_args=(--run-id "$run_id")
+  if [[ "$force_rebuild" == "1" ]]; then
+    launch_args+=(--rebuild)
+  fi
+
+  echo "=== [0/5] Launch & Doctor ==="
+  cmd_launch "${launch_args[@]}"
+  SUITE_LAUNCHED="1"
+  load_state "$run_id"
+  cmd_doctor --run-id "$run_id"
+
+  # Wait until Chromium finishes loading the fixture page and /json/list exposes its title.
+  local dom_ready="0"
+  for _ in $(seq 1 50); do
+    local ready_state=""
+    ready_state="$("$AXON_BIN" --sock "$AXON_SOCK" eval @tab:1 "document.readyState + ':' + document.title" 2>/dev/null || true)"
+    if [[ "$ready_state" == "complete:Axon Verification Workbench" ]] && \
+       "$AXON_BIN" --sock "$AXON_SOCK" targets 2>/dev/null | grep -q "Axon Verification Workbench"; then
+      dom_ready="1"
+      break
+    fi
+    sleep 0.1
+  done
+  [[ "$dom_ready" == "1" ]] || die "fixture page did not reach complete:Axon Verification Workbench"
+
+  echo "=== [1/5] Journey 1: Targets & Snapshots ==="
+  local targets_out snap_full snap_budget snap_focus_range invalid_target_out invalid_target_rc
+  targets_out="$(cmd_cli --run-id "$run_id" --label j1-targets -- targets)"
+  assert_contains "$targets_out" "@tab:1" "j1-targets"
+  assert_contains "$targets_out" "Axon Verification Workbench" "j1-targets"
+  assert_contains "$targets_out" "http://127.0.0.1:${FIXTURE_PORT}/" "j1-targets"
+
+  snap_full="$(cmd_cli --run-id "$run_id" --label j1-snap-full -- snap @tab:1)"
+  assert_contains "$snap_full" "Axon Verification Workbench" "j1-snap-full"
+  assert_contains "$snap_full" "Environment Name" "j1-snap-full"
+  assert_contains "$snap_full" "Access Scope" "j1-snap-full"
+  assert_contains "$snap_full" "Create Token" "j1-snap-full"
+  assert_contains "$snap_full" "Catalog Items" "j1-snap-full"
+
+  snap_budget="$(cmd_cli --run-id "$run_id" --label j1-snap-budget -- snap @tab:1 --budget 300 --collapse-nav)"
+  assert_contains "$snap_budget" "Primary navigation" "j1-snap-budget"
+  assert_contains "$snap_budget" "5 controls" "j1-snap-budget"
+  if [[ "${#snap_budget}" -ge "${#snap_full}" ]]; then
+    die "j1-snap-budget (${#snap_budget} chars) was not shorter than j1-snap-full (${#snap_full} chars)"
+  fi
+
+  local catalog_list_ref
+  catalog_list_ref="$(extract_ref "$snap_budget" 'list (@l[0-9]+) \([0-9]+/60 shown\)')" || die "j1: failed to extract catalog list ref"
+
+  snap_focus_range="$(cmd_cli --run-id "$run_id" --label j1-snap-focus-range -- snap @tab:1 --focus "$catalog_list_ref" --range 1:3)"
+  assert_contains "$snap_focus_range" "focus:" "j1-snap-focus-range"
+  assert_contains "$snap_focus_range" "showing 1..3 of 60" "j1-snap-focus-range"
+  assert_contains "$snap_focus_range" "Catalog Item 02" "j1-snap-focus-range"
+  assert_contains "$snap_focus_range" "Catalog Item 03" "j1-snap-focus-range"
+  assert_not_contains "$snap_focus_range" "Catalog Item 01" "j1-snap-focus-range"
+  assert_not_contains "$snap_focus_range" "Catalog Item 04" "j1-snap-focus-range"
+
+  set +e
+  invalid_target_out="$(cmd_cli --run-id "$run_id" --label j1-invalid-target -- snap @tab:99 2>&1)"
+  invalid_target_rc=$?
+  set -e
+  [[ "$invalid_target_rc" -ne 0 ]] || die "j1-invalid-target: expected non-zero exit for @tab:99"
+  assert_contains "$invalid_target_out" "target_not_found" "j1-invalid-target"
+
+  echo "=== [2/5] Journey 2: Batched Actions & Merkle Deltas ==="
+  local snap_pre_batch env_input scope_select create_btn do_batch_out snap_post_batch do_guard_out
+  snap_pre_batch="$(cmd_cli --run-id "$run_id" --label j2-snap-pre -- snap @tab:1 --collapse-nav)"
+  env_input="$(extract_ref "$snap_pre_batch" 'input (@i[0-9]+) "Environment Name"')" || die "j2: missing env input ref"
+  scope_select="$(extract_ref "$snap_pre_batch" 'select (@s[0-9]+) "Access Scope"')" || die "j2: missing scope select ref"
+  create_btn="$(extract_ref "$snap_pre_batch" 'btn (@b[0-9]+) "Create Token"')" || die "j2: missing create btn ref"
+
+  do_batch_out="$(cmd_cli --run-id "$run_id" --label j2-do-batch -- do @tab:1 "fill ${env_input} \"staging\"" "select ${scope_select} \"write\"" "click ${create_btn}")"
+  assert_contains "$do_batch_out" "ok do (3/3)" "j2-do-batch"
+  assert_contains "$do_batch_out" "~ " "j2-do-batch"
+  assert_contains "$do_batch_out" "+ " "j2-do-batch"
+  assert_contains "$do_batch_out" "Token created: staging (write, audit=off)" "j2-do-batch"
+  assert_contains "$do_batch_out" "Revoke staging" "j2-do-batch"
+
+  snap_post_batch="$(cmd_cli --run-id "$run_id" --label j2-snap-post -- snap @tab:1 --collapse-nav)"
+  assert_contains "$snap_post_batch" "Token created: staging (write, audit=off)" "j2-snap-post"
+  assert_contains "$snap_post_batch" "Revoke staging" "j2-snap-post"
+
+  do_guard_out="$(cmd_cli --run-id "$run_id" --label j2-do-guard -- do @tab:1 'if @b999 click' 'scroll 200')"
+  assert_contains "$do_guard_out" "ok do (2/2)" "j2-do-guard"
+
+  echo "=== [3/5] Journey 3: Guarded Refs & Occlusion ==="
+  local open_modal_btn open_modal_out snap_modal modal_ref dismiss_btn occluded_create_btn
+  local occluded_out occluded_rc dismiss_out snap_recovered stale_out stale_rc unknown_out unknown_rc
+  open_modal_btn="$(extract_ref "$snap_post_batch" 'btn (@b[0-9]+) "Open Modal"')" || die "j3: missing open modal ref"
+
+  open_modal_out="$(cmd_cli --run-id "$run_id" --label j3-open-modal -- do @tab:1 "click ${open_modal_btn}")"
+  assert_contains "$open_modal_out" "Blocking Confirmation Modal" "j3-open-modal"
+  assert_contains "$open_modal_out" "Dismiss Modal" "j3-open-modal"
+
+  snap_modal="$(cmd_cli --run-id "$run_id" --label j3-snap-modal -- snap @tab:1 --budget 300 --collapse-nav)"
+  assert_contains "$snap_modal" "[occluded]" "j3-snap-modal"
+  modal_ref="$(extract_ref "$snap_modal" 'dialog (@d[0-9]+) "Blocking Confirmation Modal"')" || die "j3: missing modal dialog ref"
+  dismiss_btn="$(extract_ref "$snap_modal" 'btn (@b[0-9]+) "Dismiss Modal"')" || die "j3: missing dismiss modal ref"
+  occluded_create_btn="$(extract_ref "$snap_modal" 'btn (@b[0-9]+) "Create Token"')" || die "j3: missing occluded create btn ref"
+
+  local modal_png="$EVIDENCE_DIR/modal-occluded.png"
+  cmd_cli --run-id "$run_id" --label j3-shot-modal -- shot @tab:1 --out "$modal_png" >/dev/null
+  verify_png "$modal_png" 10000
+
+  set +e
+  occluded_out="$(cmd_cli --run-id "$run_id" --label j3-click-occluded -- do @tab:1 "click ${occluded_create_btn}" 2>&1)"
+  occluded_rc=$?
+  set -e
+  [[ "$occluded_rc" -ne 0 ]] || die "j3-click-occluded: expected non-zero exit for occluded button"
+  assert_contains "$occluded_out" "occluded" "j3-click-occluded"
+  assert_contains "$occluded_out" "blocked by ${modal_ref}" "j3-click-occluded"
+
+  dismiss_out="$(cmd_cli --run-id "$run_id" --label j3-dismiss-modal -- do @tab:1 "click ${dismiss_btn}")"
+  assert_contains "$dismiss_out" "Modal dismissed" "j3-dismiss-modal"
+
+  snap_recovered="$(cmd_cli --run-id "$run_id" --label j3-snap-recovered -- snap @tab:1 --collapse-nav)"
+  assert_not_contains "$snap_recovered" 'btn '"${occluded_create_btn}"' "Create Token" [occluded]' "j3-snap-recovered"
+
+  # Stale ref (dismiss button removed when modal closed) + nonexistent ref must fail fast.
+  set +e
+  stale_out="$(cmd_cli --run-id "$run_id" --label j3-stale-ref -- do @tab:1 "click ${dismiss_btn}" 2>&1)"
+  stale_rc=$?
+  set -e
+  [[ "$stale_rc" -ne 0 ]] || die "j3-stale-ref: expected non-zero exit for dismissed modal ref ${dismiss_btn}"
+  assert_contains "$stale_out" "unknown_ref" "j3-stale-ref"
+
+  set +e
+  unknown_out="$(cmd_cli --run-id "$run_id" --label j3-unknown-ref -- do @tab:1 'click @b9999' 2>&1)"
+  unknown_rc=$?
+  set -e
+  [[ "$unknown_rc" -ne 0 ]] || die "j3-unknown-ref: expected non-zero exit for @b9999"
+  assert_contains "$unknown_out" "unknown_ref" "j3-unknown-ref"
+
+  echo "=== [4/5] Journey 4: Passive Telemetry & Quiescence Settle ==="
+  local async_btn js_err_btn net_err_btn async_out wait_to_out wait_to_rc js_err_out net_err_out watch_out
+  async_btn="$(extract_ref "$snap_recovered" 'btn (@b[0-9]+) "Trigger Async Reveal"')" || die "j4: missing async btn ref"
+  js_err_btn="$(extract_ref "$snap_recovered" 'btn (@b[0-9]+) "Trigger JS Error"')" || die "j4: missing js err btn ref"
+  net_err_btn="$(extract_ref "$snap_recovered" 'btn (@b[0-9]+) "Trigger Failing Request"')" || die "j4: missing net err btn ref"
+
+  async_out="$(cmd_cli --run-id "$run_id" --label j4-async-wait -- do @tab:1 "click ${async_btn}" 'wait "Async payload ready" --timeout 3000')"
+  assert_contains "$async_out" "ok do (2/2)" "j4-async-wait"
+  assert_contains "$async_out" "Async payload ready" "j4-async-wait"
+
+  set +e
+  wait_to_out="$(cmd_cli --run-id "$run_id" --label j4-wait-timeout -- do @tab:1 'wait "Never appears" --timeout 200' 2>&1)"
+  wait_to_rc=$?
+  set -e
+  [[ "$wait_to_rc" -ne 0 ]] || die "j4-wait-timeout: expected non-zero exit for unmet wait"
+  assert_contains "$wait_to_out" "wait_timeout" "j4-wait-timeout"
+
+  js_err_out="$(cmd_cli --run-id "$run_id" --label j4-js-err -- do @tab:1 "click ${js_err_btn}")"
+  assert_contains "$js_err_out" "! js.exception" "j4-js-err"
+  assert_contains "$js_err_out" "axon-verify-js-error" "j4-js-err"
+
+  net_err_out="$(cmd_cli --run-id "$run_id" --label j4-net-err -- do @tab:1 "click ${net_err_btn}")"
+  assert_contains "$net_err_out" "! net.http" "j4-net-err"
+  assert_contains "$net_err_out" "500" "j4-net-err"
+  assert_contains "$net_err_out" "/api/fail" "j4-net-err"
+
+  watch_out="$(cmd_cli --run-id "$run_id" --label j4-watch -- watch @tab:1 --timeout 300)"
+  if [[ "$watch_out" != *"= no events"* && "$watch_out" != *"! "* ]]; then
+    die "j4-watch: unexpected watch output: $watch_out"
+  fi
+
+  echo "=== [5/5] Journey 5: Screenshots, Eval & Auto-Spawn ==="
+  local final_png="$EVIDENCE_DIR/final-workbench.png"
+  cmd_cli --run-id "$run_id" --label j5-shot-final -- shot @tab:1 --out "$final_png" >/dev/null
+  verify_png "$final_png" 10000
+
+  local eval_out
+  eval_out="$(cmd_cli --run-id "$run_id" --label j5-eval-title -- eval @tab:1 "document.title")"
+  assert_contains "$eval_out" "Axon Verification Workbench" "j5-eval-title"
+
+  # Isolated auto-spawn + 0600 socket + clean shutdown check
+  SUITE_AUTOSPAWN_SOCK="$RUN_DIR/autospawn.sock"
+  rm -f "$SUITE_AUTOSPAWN_SOCK"
+  local auto_ping_out auto_sock_mode auto_shut_out
+  auto_ping_out="$(AXON_CDP_PORT="$CDP_PORT" AXON_DAEMON_BIN="$AXOND_BIN" timeout 10 "$AXON_BIN" --sock "$SUITE_AUTOSPAWN_SOCK" ping)"
+  assert_contains "$auto_ping_out" "pong axond/" "j5-autospawn-ping"
+  assert_contains "$auto_ping_out" "cdp=127.0.0.1:${CDP_PORT}" "j5-autospawn-ping"
+
+  [[ -S "$SUITE_AUTOSPAWN_SOCK" ]] || die "j5-autospawn: socket not created at $SUITE_AUTOSPAWN_SOCK"
+  auto_sock_mode="$(stat -c '%a' "$SUITE_AUTOSPAWN_SOCK")"
+  [[ "$auto_sock_mode" == "600" ]] || die "j5-autospawn: socket mode is $auto_sock_mode, expected 600"
+
+  SUITE_AUTOSPAWN_PID="$(pgrep -f -- "$SUITE_AUTOSPAWN_SOCK" | head -n 1 || true)"
+  [[ -n "$SUITE_AUTOSPAWN_PID" ]] || die "j5-autospawn: could not locate auto-spawned axond PID for $SUITE_AUTOSPAWN_SOCK"
+
+  auto_shut_out="$(timeout 5 "$AXON_BIN" --sock "$SUITE_AUTOSPAWN_SOCK" shutdown)"
+  assert_contains "$auto_shut_out" "ok" "j5-autospawn-shutdown"
+
+  local auto_dead="0"
+  for _ in $(seq 1 30); do
+    if ! is_pid_alive "$SUITE_AUTOSPAWN_PID"; then
+      auto_dead="1"
+      break
+    fi
+    sleep 0.1
+  done
+  [[ "$auto_dead" == "1" ]] || die "j5-autospawn: PID $SUITE_AUTOSPAWN_PID still alive after shutdown"
+  local recorded_auto_pid="$SUITE_AUTOSPAWN_PID"
+  SUITE_AUTOSPAWN_PID=""
+  rm -f "$SUITE_AUTOSPAWN_SOCK"
+  SUITE_AUTOSPAWN_SOCK=""
+
+  {
+    echo "=== [$(date -u +%Y-%m-%dT%H:%M:%SZ)] j5-autospawn ==="
+    echo "ping: $auto_ping_out"
+    echo "socket_mode: $auto_sock_mode"
+    echo "pid: $recorded_auto_pid (cleanly exited after shutdown)"
+    echo ""
+  } >>"$EVIDENCE_DIR/transcript.log"
+
+  cat >"$EVIDENCE_DIR/summary.txt" <<EOF
+RUN_ID=$run_id
+STATUS=PASS
+JOURNEYS=5/5 PASS
+  1. Targets & Snapshots: PASS (targets, snap, --budget 300 --collapse-nav, --focus $catalog_list_ref --range 1:3, @tab:99 target_not_found)
+  2. Batched Actions & Merkle Deltas: PASS (fill+select+click 3/3 +/~ delta, DOM persistence, if @b999 click + scroll)
+  3. Guarded Refs & Occlusion: PASS (modal open, modal-occluded.png, occluded blocked by $modal_ref, dismiss recovery, stale/unknown ref fail-fast)
+  4. Passive Telemetry & Quiescence Settle: PASS (async wait 400ms, wait_timeout 200ms, ! js.exception, ! net.http 500 /api/fail, watch)
+  5. Screenshots, Eval & Auto-Spawn: PASS (final-workbench.png, eval document.title, auto-spawn 0600 socket + shutdown PID $recorded_auto_pid teardown)
+ARTIFACTS:
+  $EVIDENCE_DIR/transcript.log
+  $EVIDENCE_DIR/summary.txt
+  $modal_png
+  $final_png
+EOF
+
+  SUITE_STATUS="PASS"
+  cat "$EVIDENCE_DIR/summary.txt"
+}
+
 main() {
-  [[ $# -ge 1 ]] || die "usage: verify-axon.sh <launch|doctor|cli|capture-cdp-shot|cleanup> [args...]"
+  [[ $# -ge 1 ]] || die "usage: verify-axon.sh <launch|doctor|cli|capture-cdp-shot|cleanup|run-suite> [args...]"
   local sub="$1"
   shift
   case "$sub" in
@@ -436,6 +773,7 @@ main() {
     cli) cmd_cli "$@" ;;
     capture-cdp-shot) cmd_capture_shot "$@" ;;
     cleanup) cmd_cleanup "$@" ;;
+    run-suite) cmd_run_suite "$@" ;;
     *) die "unknown subcommand: $sub" ;;
   esac
 }
