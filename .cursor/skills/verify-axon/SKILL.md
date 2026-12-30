@@ -1,6 +1,6 @@
 ---
 name: verify-axon
-description: "End-to-end verification harness for axon (native Blood CLI, axond daemon over 0600 Unix socket, and pure-Blood CDP driver) against a real isolated headless Chromium browser and local fixture app. Use whenever proving axon CLI/daemon/CDP behavior, reproducing browser automation bugs, or verifying changes before opening or merging a PR."
+description: "End-to-end verification harness for axon (native Blood CLI, axond daemon over 0600 Unix socket, pure-Blood CDP driver, and pure-Blood Linux AT-SPI2 native desktop driver) against real isolated headless Chromium and GTK3/Broadway/AT-SPI2 fixtures. Use whenever proving axon CLI/daemon/CDP/native behavior, reproducing automation bugs, or verifying changes before opening or merging a PR."
 ---
 
 # Verify `axon`
@@ -19,6 +19,17 @@ RUN_ID=my-run .cursor/skills/verify-axon/scripts/verify-axon.sh run-suite
 ```
 
 `run-suite` fails non-zero immediately if any assertion fails, cleans up all spawned PIDs (including the isolated auto-spawned daemon in Journey 5) on exit or failure, and preserves `transcript.log`, `summary.txt`, `modal-occluded.png`, `final-workbench.png`, and per-step `.txt` logs under `$HOME/.cache/axon-verify/$RUN_ID/evidence/`.
+
+## Unified Native Desktop + Browser Verification (`run-native-suite`)
+
+Run the isolated Linux AT-SPI2 native desktop (`@win:1`) + browser (`@tab:1`) verification suite against a single `dist/axond` instance (private `dbus-daemon --session`, `at-spi2-registryd`, `broadwayd`, `native-gtk-fixture.py`, `fixture-server.py`, and headless Chromium, with PID-exact `EXIT`-trap cleanup and preserved evidence):
+
+```sh
+RUN_ID=my-native-run .cursor/skills/verify-axon/scripts/verify-axon.sh run-native-suite
+# or: .cursor/skills/verify-axon/scripts/verify-axon.sh run-native-suite [--run-id <id>] [--rebuild]
+```
+
+See [features/native-desktop-windows.md](./features/native-desktop-windows.md) for the verified assertions (`targets`, `snap @win:1`, batched `fill`+`click`+`wait` Merkle delta, live `stale_gone`, `unsupported_native_step` on `goto`, and side-by-side `@tab:1` snapshot).
 
 ## Launch
 
@@ -114,8 +125,9 @@ Verify after cleanup that the recorded PIDs are dead and the evidence files rema
 
 All scripts live under `.cursor/skills/verify-axon/scripts/` and are executable:
 
-- [`scripts/verify-axon.sh`](./scripts/verify-axon.sh) — main harness entrypoint (`launch`, `doctor`, `cli`, `capture-cdp-shot`, `cleanup`, `run-suite`).
+- [`scripts/verify-axon.sh`](./scripts/verify-axon.sh) — main harness entrypoint (`launch`, `doctor`, `cli`, `capture-cdp-shot`, `cleanup`, `run-suite`, `run-native-suite`).
 - [`scripts/fixture-server.py`](./scripts/fixture-server.py) — zero-dependency Python 3 local HTTP server serving the multi-state `Axon Verification Workbench` fixture app (`/`, `/health`, `/api/fail`, `/api/slow`).
+- [`scripts/native-gtk-fixture.py`](./scripts/native-gtk-fixture.py) — PyGObject GTK3 desktop fixture app (`Axon Native Verification Fixture`) run under `GDK_BACKEND=broadway` + AT-SPI2 with text entry, action button, status label, and remove-button trigger.
 - [`scripts/cdp-shot.py`](./scripts/cdp-shot.py) — zero-dependency Python 3 RFC 6455 WebSocket helper calling CDP `Page.captureScreenshot` on the isolated Chromium port.
 
 To keep the feature map honest as `axon` evolves, run `/maintain-verification-skill`.
