@@ -1,10 +1,11 @@
 # axon verification map
 
-This directory is the maintained source for verifying the user-facing behavior of `axon` (CLI, `axond` daemon, and CDP driver). Read this index before driving the app, then follow the matching feature file as the recipe.
+This directory is the maintained source for verifying the user-facing behavior of `axon` (CLI, `axond` daemon, CDP browser driver, and Linux AT-SPI2 native desktop driver). Read this index before driving the app, then follow the matching feature file as the recipe.
 
 ## Baseline preconditions
 
-- For a one-command full regression pass across all 5 features, run `RUN_ID=<id> .cursor/skills/verify-axon/scripts/verify-axon.sh run-suite`.
+- For a one-command full browser regression pass across all 5 browser features, run `RUN_ID=<id> .cursor/skills/verify-axon/scripts/verify-axon.sh run-suite`.
+- For a one-command unified browser (`@tab:1`) + Linux native desktop (`@win:1`) regression pass, run `RUN_ID=<id> .cursor/skills/verify-axon/scripts/verify-axon.sh run-native-suite`.
 - For manual step-by-step verification, launch an isolated verification stack with `.cursor/skills/verify-axon/scripts/verify-axon.sh launch`.
 - Export or pass `--run-id <RUN_ID>` (or rely on `LATEST_RUN_ID` in single-run sessions) so concurrent runs never share ports, Chromium profiles, or Unix sockets.
 - Run `.cursor/skills/verify-axon/scripts/verify-axon.sh doctor` and require all 8 checks to pass (all 3 PIDs alive, `axon.sock` mode `600`, fixture `/health` 200, CDP `/json/list` exposing `Axon Verification Workbench`, and `axon ping` matching `CDP_PORT`).
@@ -44,3 +45,4 @@ Keep internal implementation details out of the map. Name only user paths, stabl
 - [Guarded refs and occlusion](./guarded-refs-and-occlusion.md) covers triple-guarded `@ref` validation, modal occlusion detection (`occluded ... blocked by`), dismissal recovery, and stale/unknown ref fail-fast rejection.
 - [Passive telemetry and settle](./passive-telemetry-and-settle.md) covers automatic `! js.exception` and `! net.http` reporting, `axon watch`, and `wait "<text>" --timeout` quiescence settling.
 - [Screenshots and eval](./screenshots-and-eval.md) covers native `axon shot`, `axon eval`, isolated daemon auto-spawn + `shutdown`, and the direct CDP screenshot helper.
+- [Native desktop windows](./native-desktop-windows.md) covers Linux AT-SPI2 `@win:N` discovery alongside `@tab:N`, native `snap`, batched `fill`/`click`/`wait` Merkle deltas, live `stale_gone`, and `unsupported_native_step` rejection.

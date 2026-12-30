@@ -10,6 +10,7 @@ set -euo pipefail
 #   capture-cdp-shot [--run-id <id>] <out.png>
 #   cleanup [--run-id <id>]
 #   run-suite [--run-id <id>] [--rebuild]
+#   run-native-suite [--run-id <id>] [--rebuild]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
@@ -763,8 +764,390 @@ EOF
   cat "$EVIDENCE_DIR/summary.txt"
 }
 
+NATIVE_RUN_ID=""
+NATIVE_RUN_DIR=""
+NATIVE_EVIDENCE_DIR=""
+NATIVE_LOGS_DIR=""
+NATIVE_PIDS_DIR=""
+NATIVE_PROFILE_DIR=""
+NATIVE_XDG_DIR=""
+NATIVE_SOCK=""
+NATIVE_DBUS_SOCK=""
+NATIVE_AXON_BIN=""
+NATIVE_AXOND_PID=""
+NATIVE_CHROMIUM_PID=""
+NATIVE_FIXTURE_PID=""
+NATIVE_GTK_PID=""
+NATIVE_BROADWAY_PID=""
+NATIVE_ATSPI_PID=""
+NATIVE_DBUS_PID=""
+NATIVE_SUITE_STATUS="FAIL"
+
+find_atspi_registryd() {
+  local cand
+  for cand in /usr/lib/at-spi2-registryd /usr/libexec/at-spi2-registryd /usr/lib/at-spi2-core/at-spi2-registryd; do
+    if [[ -x "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+native_suite_cleanup() {
+  local exit_rc=$?
+  set +e
+  if [[ -n "${NATIVE_AXOND_PID:-}" ]] && is_pid_alive "$NATIVE_AXOND_PID" && [[ -S "${NATIVE_SOCK:-}" ]]; then
+    timeout 2 "$NATIVE_AXON_BIN" --sock "$NATIVE_SOCK" shutdown >/dev/null 2>&1 || true
+    sleep 0.2
+  fi
+
+  kill_exact_pid "${NATIVE_AXOND_PID:-}" "axond"
+  kill_exact_pid "${NATIVE_CHROMIUM_PID:-}" "chromium"
+  kill_exact_pid "${NATIVE_FIXTURE_PID:-}" "fixture"
+  kill_exact_pid "${NATIVE_GTK_PID:-}" "native-gtk-fixture"
+  kill_exact_pid "${NATIVE_BROADWAY_PID:-}" "broadwayd"
+  kill_exact_pid "${NATIVE_ATSPI_PID:-}" "at-spi2-registryd"
+  kill_exact_pid "${NATIVE_DBUS_PID:-}" "dbus-daemon"
+
+  if [[ -n "${NATIVE_RUN_DIR:-}" ]]; then
+    rm -rf "${NATIVE_PROFILE_DIR:-}" "${NATIVE_LOGS_DIR:-}" "${NATIVE_PIDS_DIR:-}" \
+      "${NATIVE_XDG_DIR:-}" "${NATIVE_SOCK:-}" "${NATIVE_DBUS_SOCK:-}"
+    if [[ -f "$NATIVE_RUN_DIR/state.env" ]]; then
+      sed -i 's/^CLEANED_UP=.*/CLEANED_UP="1"/' "$NATIVE_RUN_DIR/state.env"
+    fi
+  fi
+
+  if [[ -n "${NATIVE_EVIDENCE_DIR:-}" && -d "${NATIVE_EVIDENCE_DIR:-}" ]]; then
+    echo "CLEANED verify-axon native run_id=${NATIVE_RUN_ID:-unknown}"
+    echo "PRESERVED_EVIDENCE=$NATIVE_EVIDENCE_DIR"
+    ls -la "$NATIVE_EVIDENCE_DIR"
+  fi
+
+  if [[ "${NATIVE_SUITE_STATUS:-FAIL}" == "PASS" && "$exit_rc" -eq 0 ]]; then
+    echo "NATIVE SUITE PASS run_id=${NATIVE_RUN_ID:-unknown}"
+  else
+    echo "NATIVE SUITE FAIL run_id=${NATIVE_RUN_ID:-unknown} (exit=$exit_rc)" >&2
+  fi
+  exit "$exit_rc"
+}
+
+cmd_run_native_suite() {
+  local run_id="${RUN_ID:-${AXON_VERIFY_RUN_ID:-}}"
+  local force_rebuild="0"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --run-id) run_id="$2"; shift 2 ;;
+      --rebuild) force_rebuild="1"; shift ;;
+      *) die "run-native-suite: unknown argument: $1" ;;
+    esac
+  done
+
+  [[ -x "$CHROMIUM_BIN" ]] || die "chromium binary not found or not executable at $CHROMIUM_BIN"
+  command -v dbus-daemon >/dev/null 2>&1 || die "dbus-daemon not found on PATH"
+  command -v broadwayd >/dev/null 2>&1 || die "broadwayd not found on PATH"
+  local atspi_reg_bin
+  atspi_reg_bin="$(find_atspi_registryd)" || die "at-spi2-registryd not found in /usr/lib or /usr/libexec"
+  python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' 2>/dev/null \
+    || die "Python PyGObject GTK 3.0 bindings are required for run-native-suite"
+
+  build_binaries "$force_rebuild"
+
+  if [[ -z "$run_id" ]]; then
+    run_id="native-suite-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
+  fi
+
+  local run_dir="$CACHE_BASE/$run_id"
+  local evidence_dir="$run_dir/evidence"
+  local logs_dir="$run_dir/logs"
+  local pids_dir="$run_dir/pids"
+  local profile_dir="$run_dir/chrome-profile"
+  local xdg_dir="$run_dir/xdg-runtime"
+  local sock_path="$run_dir/axon.sock"
+  local dbus_sock="$run_dir/a11y-bus.sock"
+  local dbus_addr="unix:path=${dbus_sock}"
+
+  mkdir -p "$evidence_dir" "$logs_dir" "$pids_dir" "$profile_dir" "$xdg_dir"
+  chmod 700 "$xdg_dir"
+
+  NATIVE_RUN_ID="$run_id"
+  NATIVE_RUN_DIR="$run_dir"
+  NATIVE_EVIDENCE_DIR="$evidence_dir"
+  NATIVE_LOGS_DIR="$logs_dir"
+  NATIVE_PIDS_DIR="$pids_dir"
+  NATIVE_PROFILE_DIR="$profile_dir"
+  NATIVE_XDG_DIR="$xdg_dir"
+  NATIVE_SOCK="$sock_path"
+  NATIVE_DBUS_SOCK="$dbus_sock"
+  NATIVE_AXON_BIN="$REPO_ROOT/dist/axon"
+  NATIVE_AXOND_PID=""
+  NATIVE_CHROMIUM_PID=""
+  NATIVE_FIXTURE_PID=""
+  NATIVE_GTK_PID=""
+  NATIVE_BROADWAY_PID=""
+  NATIVE_ATSPI_PID=""
+  NATIVE_DBUS_PID=""
+  NATIVE_SUITE_STATUS="FAIL"
+  trap native_suite_cleanup EXIT
+
+  local fixture_port cdp_port broadway_port broadway_display
+  fixture_port="$(free_port)"
+  cdp_port="$(free_port)"
+  while [[ "$cdp_port" == "$fixture_port" ]]; do
+    cdp_port="$(free_port)"
+  done
+  broadway_port="$(free_port)"
+  while [[ "$broadway_port" == "$fixture_port" || "$broadway_port" == "$cdp_port" ]]; do
+    broadway_port="$(free_port)"
+  done
+  broadway_display="5"
+  local fixture_url="http://127.0.0.1:${fixture_port}/"
+
+  echo "=== [0/6] Launch Isolated D-Bus + AT-SPI2 + Broadway + GTK3 + Chromium + axond ==="
+
+  # 1. Start isolated D-Bus session daemon for AT-SPI2
+  setsid dbus-daemon --session --nofork --address="$dbus_addr" \
+    </dev/null >"$logs_dir/dbus.log" 2>&1 &
+  NATIVE_DBUS_PID="$!"
+  echo "$NATIVE_DBUS_PID" >"$pids_dir/dbus.pid"
+
+  local dbus_ready="0"
+  for _ in $(seq 1 50); do
+    if [[ -S "$dbus_sock" ]]; then
+      dbus_ready="1"
+      break
+    fi
+    sleep 0.1
+  done
+  [[ "$dbus_ready" == "1" ]] || die "isolated dbus-daemon failed to bind $dbus_sock (see $logs_dir/dbus.log)"
+
+  # 2. Start isolated AT-SPI2 registry daemon on our private bus
+  setsid env \
+    DBUS_SESSION_BUS_ADDRESS="$dbus_addr" \
+    AT_SPI_BUS_ADDRESS="$dbus_addr" \
+    "$atspi_reg_bin" \
+    </dev/null >"$logs_dir/atspi-registryd.log" 2>&1 &
+  NATIVE_ATSPI_PID="$!"
+  echo "$NATIVE_ATSPI_PID" >"$pids_dir/atspi-registryd.pid"
+  sleep 0.3
+  is_pid_alive "$NATIVE_ATSPI_PID" || die "at-spi2-registryd exited early (see $logs_dir/atspi-registryd.log)"
+
+  # 3. Start isolated GTK3 Broadway display daemon
+  setsid env \
+    XDG_RUNTIME_DIR="$xdg_dir" \
+    broadwayd -a 127.0.0.1 -p "$broadway_port" ":$broadway_display" \
+    </dev/null >"$logs_dir/broadwayd.log" 2>&1 &
+  NATIVE_BROADWAY_PID="$!"
+  echo "$NATIVE_BROADWAY_PID" >"$pids_dir/broadwayd.pid"
+  sleep 0.3
+  is_pid_alive "$NATIVE_BROADWAY_PID" || die "broadwayd exited early (see $logs_dir/broadwayd.log)"
+
+  # 4. Start GTK3 native fixture app wired to Broadway + our private AT-SPI2 bus
+  setsid env \
+    XDG_RUNTIME_DIR="$xdg_dir" \
+    GDK_BACKEND=broadway \
+    BROADWAY_DISPLAY=":$broadway_display" \
+    GTK_A11Y=atspi \
+    NO_AT_BRIDGE=0 \
+    DBUS_SESSION_BUS_ADDRESS="$dbus_addr" \
+    AT_SPI_BUS_ADDRESS="$dbus_addr" \
+    python3 "$SCRIPT_DIR/native-gtk-fixture.py" \
+    </dev/null >"$logs_dir/native-gtk-fixture.log" 2>&1 &
+  NATIVE_GTK_PID="$!"
+  echo "$NATIVE_GTK_PID" >"$pids_dir/native-gtk-fixture.pid"
+  sleep 0.4
+  is_pid_alive "$NATIVE_GTK_PID" || die "native-gtk-fixture.py exited early (see $logs_dir/native-gtk-fixture.log)"
+
+  # 5. Start isolated HTTP fixture server
+  setsid python3 "$SCRIPT_DIR/fixture-server.py" --port "$fixture_port" \
+    </dev/null >"$logs_dir/fixture.log" 2>&1 &
+  NATIVE_FIXTURE_PID="$!"
+  echo "$NATIVE_FIXTURE_PID" >"$pids_dir/fixture.pid"
+
+  local fixture_ready="0"
+  for _ in $(seq 1 50); do
+    if curl -fsS "http://127.0.0.1:${fixture_port}/health" >/dev/null 2>&1; then
+      fixture_ready="1"
+      break
+    fi
+    sleep 0.1
+  done
+  [[ "$fixture_ready" == "1" ]] || die "fixture server failed to become ready (see $logs_dir/fixture.log)"
+
+  # 6. Start isolated headless Chromium on ephemeral CDP port
+  setsid "$CHROMIUM_BIN" \
+    --headless=new \
+    --no-sandbox \
+    --disable-gpu \
+    --disable-dev-shm-usage \
+    --no-first-run \
+    --no-default-browser-check \
+    --window-size=1280,800 \
+    --remote-debugging-address=127.0.0.1 \
+    --remote-debugging-port="$cdp_port" \
+    --user-data-dir="$profile_dir" \
+    "$fixture_url" \
+    </dev/null >"$logs_dir/chromium.log" 2>&1 &
+  NATIVE_CHROMIUM_PID="$!"
+  echo "$NATIVE_CHROMIUM_PID" >"$pids_dir/chromium.pid"
+
+  local cdp_ready="0"
+  for _ in $(seq 1 100); do
+    if curl -fsS "http://127.0.0.1:${cdp_port}/json/list" 2>/dev/null | grep -q "127.0.0.1:${fixture_port}"; then
+      cdp_ready="1"
+      break
+    fi
+    sleep 0.1
+  done
+  [[ "$cdp_ready" == "1" ]] || die "headless Chromium CDP failed to expose fixture page (see $logs_dir/chromium.log)"
+
+  # 7. Start ONE compiled axond serving both CDP (@tab:1) and AT-SPI2 (@win:1)
+  setsid env \
+    DBUS_SESSION_BUS_ADDRESS="$dbus_addr" \
+    AT_SPI_BUS_ADDRESS="$dbus_addr" \
+    "$REPO_ROOT/dist/axond" \
+    --sock "$sock_path" \
+    --cdp-port "$cdp_port" \
+    </dev/null >"$logs_dir/axond.log" 2>&1 &
+  NATIVE_AXOND_PID="$!"
+  echo "$NATIVE_AXOND_PID" >"$pids_dir/axond.pid"
+
+  local daemon_ready="0"
+  for _ in $(seq 1 50); do
+    if [[ -S "$sock_path" ]] && "$REPO_ROOT/dist/axon" --sock "$sock_path" ping >/dev/null 2>&1; then
+      daemon_ready="1"
+      break
+    fi
+    sleep 0.1
+  done
+  [[ "$daemon_ready" == "1" ]] || die "axond failed to respond to axon ping (see $logs_dir/axond.log)"
+
+  local sock_mode
+  sock_mode="$(stat -c '%a' "$sock_path")"
+  [[ "$sock_mode" == "600" ]] || die "axond socket mode is $sock_mode, expected 600 ($sock_path)"
+
+  cat >"$run_dir/state.env" <<EOF
+RUN_ID="$run_id"
+REPO_ROOT="$REPO_ROOT"
+RUN_DIR="$run_dir"
+EVIDENCE_DIR="$evidence_dir"
+LOGS_DIR="$logs_dir"
+PIDS_DIR="$pids_dir"
+PROFILE_DIR="$profile_dir"
+AXON_SOCK="$sock_path"
+FIXTURE_PORT="$fixture_port"
+FIXTURE_URL="$fixture_url"
+CDP_PORT="$cdp_port"
+BROADWAY_PORT="$broadway_port"
+ATSPI_BUS="$dbus_addr"
+FIXTURE_PID="$NATIVE_FIXTURE_PID"
+CHROMIUM_PID="$NATIVE_CHROMIUM_PID"
+AXOND_PID="$NATIVE_AXOND_PID"
+DBUS_PID="$NATIVE_DBUS_PID"
+ATSPI_PID="$NATIVE_ATSPI_PID"
+BROADWAY_PID="$NATIVE_BROADWAY_PID"
+GTK_PID="$NATIVE_GTK_PID"
+AXON_BIN="$REPO_ROOT/dist/axon"
+AXOND_BIN="$REPO_ROOT/dist/axond"
+CLEANED_UP="0"
+EOF
+  printf '%s\n' "$run_id" >"$CACHE_BASE/LATEST_RUN_ID"
+
+  # Wait until both @tab:1 (Axon Verification Workbench) and @win:1 (Axon Native Verification Fixture) appear.
+  local both_ready="0"
+  for _ in $(seq 1 60); do
+    local t_probe=""
+    t_probe="$("$REPO_ROOT/dist/axon" --sock "$sock_path" targets 2>/dev/null || true)"
+    if [[ "$t_probe" == *"@tab:1"* && "$t_probe" == *"Axon Verification Workbench"* && \
+          "$t_probe" == *"@win:1"* && "$t_probe" == *"Axon Native Verification Fixture"* ]]; then
+      both_ready="1"
+      break
+    fi
+    sleep 0.1
+  done
+  [[ "$both_ready" == "1" ]] || die "both @tab:1 and @win:1 did not become ready in axon targets"
+
+  echo "=== [1/6] Unified Targets (@tab:1 + @win:1) ==="
+  local targets_out
+  targets_out="$(cmd_cli --run-id "$run_id" --label n1-targets -- targets)"
+  assert_contains "$targets_out" "@tab:1" "n1-targets"
+  assert_contains "$targets_out" "Axon Verification Workbench" "n1-targets"
+  assert_contains "$targets_out" "@win:1" "n1-targets"
+  assert_contains "$targets_out" "Axon Native Verification Fixture" "n1-targets"
+
+  echo "=== [2/6] Native Window Snapshot (snap @win:1) ==="
+  local snap_win note_input apply_btn remove_btn
+  snap_win="$(cmd_cli --run-id "$run_id" --label n2-snap-win -- snap @win:1)"
+  assert_contains "$snap_win" "Axon Native Verification Fixture" "n2-snap-win"
+  assert_contains "$snap_win" "Note Input" "n2-snap-win"
+  assert_contains "$snap_win" "Apply Note" "n2-snap-win"
+  assert_contains "$snap_win" "Remove Action" "n2-snap-win"
+  assert_contains "$snap_win" "Status: ready" "n2-snap-win"
+
+  note_input="$(extract_ref "$snap_win" 'input (@i[0-9]+) "Note Input"')" || die "n2: missing Note Input ref"
+  apply_btn="$(extract_ref "$snap_win" 'btn (@b[0-9]+) "Apply Note"')" || die "n2: missing Apply Note ref"
+  remove_btn="$(extract_ref "$snap_win" 'btn (@b[0-9]+) "Remove Action"')" || die "n2: missing Remove Action ref"
+
+  echo "=== [3/6] Batched Native fill + click + wait with Merkle Delta ==="
+  local do_batch_out
+  do_batch_out="$(cmd_cli --run-id "$run_id" --label n3-do-batch -- do @win:1 \
+    "fill ${note_input} \"hello native\"" \
+    "click ${apply_btn}" \
+    'wait "Applied: hello native" --timeout 3000')"
+  assert_contains "$do_batch_out" "ok do (3/3)" "n3-do-batch"
+  assert_contains "$do_batch_out" "Applied: hello native" "n3-do-batch"
+  if [[ "$do_batch_out" != *"~ "* && "$do_batch_out" != *"+ "* ]]; then
+    die "n3-do-batch: expected Merkle delta (+ or ~) in output"
+  fi
+
+  echo "=== [4/6] Live stale_gone Guard on Removed Native Widget ==="
+  local stale_out stale_rc
+  set +e
+  stale_out="$(cmd_cli --run-id "$run_id" --label n4-stale-gone -- do @win:1 \
+    "click ${remove_btn}" \
+    "click ${apply_btn}" 2>&1)"
+  stale_rc=$?
+  set -e
+  [[ "$stale_rc" -ne 0 ]] || die "n4-stale-gone: expected non-zero exit when clicking removed native button"
+  assert_contains "$stale_out" "stale_gone" "n4-stale-gone"
+
+  echo "=== [5/6] Unsupported Browser-Only Verb (goto) on @win:1 ==="
+  local goto_out goto_rc
+  set +e
+  goto_out="$(cmd_cli --run-id "$run_id" --label n5-unsupported-goto -- do @win:1 "goto http://127.0.0.1/" 2>&1)"
+  goto_rc=$?
+  set -e
+  [[ "$goto_rc" -ne 0 ]] || die "n5-unsupported-goto: expected non-zero exit for goto on @win:1"
+  assert_contains "$goto_out" "unsupported_native_step" "n5-unsupported-goto"
+
+  echo "=== [6/6] Side-by-Side Browser Snapshot (snap @tab:1) ==="
+  local snap_tab
+  snap_tab="$(cmd_cli --run-id "$run_id" --label n6-snap-tab -- snap @tab:1 --collapse-nav)"
+  assert_contains "$snap_tab" "Axon Verification Workbench" "n6-snap-tab"
+  assert_contains "$snap_tab" "Create Token" "n6-snap-tab"
+
+  cat >"$evidence_dir/summary.txt" <<EOF
+RUN_ID=$run_id
+STATUS=PASS
+CHECKS=6/6 PASS
+  1. Unified Targets: PASS (@tab:1 Axon Verification Workbench + @win:1 Axon Native Verification Fixture on 1 axond, socket mode $sock_mode)
+  2. Native Snapshot: PASS (snap @win:1 -> $note_input, $apply_btn, $remove_btn, Status: ready)
+  3. Batched Native Do: PASS (fill+click+wait 3/3 -> Applied: hello native Merkle delta)
+  4. Live stale_gone: PASS (click $remove_btn then click $apply_btn -> stale_gone)
+  5. Unsupported Verb: PASS (goto on @win:1 -> unsupported_native_step)
+  6. Side-by-Side Tab Snapshot: PASS (snap @tab:1 --collapse-nav -> Axon Verification Workbench)
+PIDS_CLEANED=dbus:$NATIVE_DBUS_PID atspi:$NATIVE_ATSPI_PID broadway:$NATIVE_BROADWAY_PID gtk:$NATIVE_GTK_PID fixture:$NATIVE_FIXTURE_PID chromium:$NATIVE_CHROMIUM_PID axond:$NATIVE_AXOND_PID
+ARTIFACTS:
+  $evidence_dir/transcript.log
+  $evidence_dir/summary.txt
+EOF
+
+  NATIVE_SUITE_STATUS="PASS"
+  cat "$evidence_dir/summary.txt"
+}
+
 main() {
-  [[ $# -ge 1 ]] || die "usage: verify-axon.sh <launch|doctor|cli|capture-cdp-shot|cleanup|run-suite> [args...]"
+  [[ $# -ge 1 ]] || die "usage: verify-axon.sh <launch|doctor|cli|capture-cdp-shot|cleanup|run-suite|run-native-suite> [args...]"
   local sub="$1"
   shift
   case "$sub" in
@@ -774,6 +1157,7 @@ main() {
     capture-cdp-shot) cmd_capture_shot "$@" ;;
     cleanup) cmd_cleanup "$@" ;;
     run-suite) cmd_run_suite "$@" ;;
+    run-native-suite) cmd_run_native_suite "$@" ;;
     *) die "unknown subcommand: $sub" ;;
   esac
 }
