@@ -1,0 +1,7 @@
+Package {
+    name: "axon.native"
+    caps: [.Net, .Clock, .Env, .Scheduler]
+    deps: [
+        Dep { name: "axon.core", source: .Path { path: "../core" }, caps: [] }
+    ]
+}

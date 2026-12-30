@@ -1,0 +1,673 @@
+namespace axon.native
+
+// AT-SPI2 well-known bus, object path, and interface names.
+pub const ATSPI_REGISTRY_BUS: str = "org.a11y.atspi.Registry"
+pub const ATSPI_ROOT_PATH: str = "/org/a11y/atspi/accessible/root"
+pub const ATSPI_NULL_PATH: str = "/org/a11y/atspi/null"
+
+pub const IFACE_ACCESSIBLE: str = "org.a11y.atspi.Accessible"
+pub const IFACE_COMPONENT: str = "org.a11y.atspi.Component"
+pub const IFACE_ACTION: str = "org.a11y.atspi.Action"
+pub const IFACE_TEXT: str = "org.a11y.atspi.Text"
+pub const IFACE_EDITABLE_TEXT: str = "org.a11y.atspi.EditableText"
+pub const IFACE_VALUE: str = "org.a11y.atspi.Value"
+
+// AT-SPI2 AtspiStateType bit positions (word 0 of GetState() -> au).
+pub const STATE_ACTIVE: u32 = 1u32
+pub const STATE_CHECKED: u32 = 4u32
+pub const STATE_DEFUNCT: u32 = 6u32
+pub const STATE_EDITABLE: u32 = 7u32
+pub const STATE_ENABLED: u32 = 8u32
+pub const STATE_EXPANDED: u32 = 10u32
+pub const STATE_FOCUSABLE: u32 = 11u32
+pub const STATE_FOCUSED: u32 = 12u32
+pub const STATE_SELECTED: u32 = 23u32
+pub const STATE_SENSITIVE: u32 = 24u32
+pub const STATE_SHOWING: u32 = 25u32
+pub const STATE_VISIBLE: u32 = 30u32
+
+const MAX_SNAPSHOT_NODES: u64 = 1024u64
+const MAX_SNAPSHOT_DEPTH: u32 = 24u32
+
+/// Concrete AT-SPI2 object reference `(bus_name, object_path)`.
+@derive(Eq, Show)
+pub struct NodeAddr {
+    pub bus: str
+    pub path: str
+}
+
+/// Snapshot of a native window paired with its `backend_id -> NodeAddr` lookup map.
+pub struct WindowCapture {
+    pub snap: axon.core.Snapshot
+    pub nodes: Map<u64, NodeAddr>
+}
+
+/// Format a stable native window target ID `<bus_name>:<object_path>`.
+pub fn format_window_id(bus: str, path: str) -> str {
+    "${bus}:${path}"
+}
+
+/// Parse `<bus_name>:<object_path>` unambiguously by splitting on `":/"`
+/// (since D-Bus unique names like `:1.42` contain `:` and object paths always begin with `/`).
+pub fn parse_window_id(target_id: str) -> NodeAddr fails { axon.core.DriverError } {
+    let sep = target_id.find(":/") catch {
+        _ => fail axon.core.DriverError {
+            code: "invalid_window_id",
+            detail: "expected <bus_name>:<object_path>, got '${target_id}'",
+        }
+    }
+    let bus = target_id[0..sep].clone()
+    let path = target_id[(sep + 1u64)..target_id.len()].clone()
+    if bus.is_empty() || !path.starts_with("/") {
+        fail axon.core.DriverError {
+            code: "invalid_window_id",
+            detail: "malformed window target id '${target_id}'",
+        }
+    }
+    NodeAddr { bus, path }
+}
+
+/// Deterministic non-zero 64-bit `backend_id` derived from `(bus_name, object_path)`.
+pub fn node_backend_id(bus: str, path: str) -> u64 {
+    let h = std.hash.Xxh64.new(0x4158_4F4E_4154_5350u64)
+    let buf = std.bytes.Bytes.with_capacity(bus.len() + path.len() + 1u64)
+    buf.push_str(bus)
+    buf.push_byte(':')
+    buf.push_str(path)
+    h.update(buf.view_of())
+    let id = h.finish()
+    if id == 0u64 { 1u64 } else { id }
+}
+
+/// Map an AT-SPI2 role name (e.g. `"push button"`, `"text"`, `"check box"`) to an `axon.core` role.
+pub fn map_atspi_role(role_name: str) -> u8 {
+    let r = role_name.trim().lower()
+    match r {
+        "push button" | "toggle button" | "menu item" | "page tab" | "spin button" | "button" => axon.core.ROLE_BUTTON,
+        "text" | "entry" | "password text" | "search" | "autocomplete" | "terminal" => axon.core.ROLE_INPUT,
+        "check box" | "check menu item" | "radio button" | "radio menu item" | "switch" => axon.core.ROLE_CHECKBOX,
+        "combo box" => axon.core.ROLE_SELECT,
+        "link" => axon.core.ROLE_LINK,
+        "heading" => axon.core.ROLE_HEADING,
+        "dialog" | "file chooser" | "color chooser" | "font chooser" => axon.core.ROLE_DIALOG,
+        "alert" | "notification" | "info bar" => axon.core.ROLE_ALERT,
+        "list" | "tree" | "table" | "tree table" | "list box" => axon.core.ROLE_LIST,
+        "list item" | "table row" | "tree item" => axon.core.ROLE_ROW,
+        "menu bar" | "menu" | "tool bar" => axon.core.ROLE_NAV,
+        "form" => axon.core.ROLE_FORM,
+        "label" | "static" | "paragraph" | "status bar" | "accelerator label" | "caption" => axon.core.ROLE_TEXT,
+        "image" | "icon" => axon.core.ROLE_IMG,
+        "frame" | "window" | "panel" | "filler" | "scroll pane" | "page tab list" | "split pane" | "viewport" | "document frame" | "application" => axon.core.ROLE_REGION,
+        _ => axon.core.ROLE_GENERIC,
+    }
+}
+
+fn has_state_bit(words: Vec<u32>, bit: u32) -> bool {
+    let idx = (bit / 32u32).to_u64()
+    if idx >= words.len() {
+        return false
+    }
+    let mask = 1u32 << (bit % 32u32)
+    (words[idx] & mask) != 0u32
+}
+
+/// Interface capabilities discovered on an AT-SPI2 node.
+@derive(Copy, Eq)
+pub struct NodeCaps {
+    pub has_action: bool
+    pub has_editable: bool
+}
+
+/// Convert AT-SPI2 `GetState()` bitmask + interfaces into `axon.core` node `FLAG_*` bits.
+pub fn map_atspi_states(state_words: Vec<u32>, role: u8, caps: NodeCaps) -> u16 {
+    let flags: u16 = 0u16
+    if state_words.is_empty() {
+        flags = flags | axon.core.FLAG_VISIBLE | axon.core.FLAG_IN_VIEWPORT
+    } else {
+        let defunct = has_state_bit(state_words, STATE_DEFUNCT)
+        let showing = has_state_bit(state_words, STATE_SHOWING)
+        let visible = has_state_bit(state_words, STATE_VISIBLE)
+        if !defunct && (showing || visible) {
+            flags = flags | axon.core.FLAG_VISIBLE
+        }
+        if !defunct && showing {
+            flags = flags | axon.core.FLAG_IN_VIEWPORT
+        }
+        let enabled = has_state_bit(state_words, STATE_ENABLED)
+        let sensitive = has_state_bit(state_words, STATE_SENSITIVE)
+        if !enabled && !sensitive {
+            flags = flags | axon.core.FLAG_DISABLED
+        }
+        if has_state_bit(state_words, STATE_FOCUSED) {
+            flags = flags | axon.core.FLAG_FOCUSED
+        }
+        if has_state_bit(state_words, STATE_CHECKED) || has_state_bit(state_words, STATE_SELECTED) {
+            flags = flags | axon.core.FLAG_CHECKED
+        }
+        if has_state_bit(state_words, STATE_EXPANDED) {
+            flags = flags | axon.core.FLAG_EXPANDED
+        }
+        if has_state_bit(state_words, STATE_EDITABLE) {
+            flags = flags | axon.core.FLAG_INTERACTIVE
+        }
+    }
+
+    if caps.has_action || caps.has_editable
+        || role == axon.core.ROLE_BUTTON
+        || role == axon.core.ROLE_INPUT
+        || role == axon.core.ROLE_CHECKBOX
+        || role == axon.core.ROLE_SELECT
+        || role == axon.core.ROLE_LINK
+    {
+        flags = flags | axon.core.FLAG_INTERACTIVE
+    }
+    flags
+}
+
+fn clamp_i16(v: i64) -> i16 {
+    if v < -32768i64 {
+        -32768i16
+    } else if v > 32767i64 {
+        32767i16
+    } else {
+        v.to_i16()
+    }
+}
+
+/// Convert screen-space AT-SPI2 extents to window-relative `RectI16` without `i32` overflow
+/// (toolkits such as GTK3/Broadway may report `INT32_MIN` for unmapped extents).
+pub fn relative_bounds(nx: i32, ny: i32, nw: i32, nh: i32, win_x: i32, win_y: i32) -> axon.core.RectI16 {
+    if nw <= 0i32 || nh <= 0i32 {
+        return axon.core.RectI16.empty()
+    }
+    axon.core.RectI16 {
+        x: clamp_i16(nx.to_i64() - win_x.to_i64()),
+        y: clamp_i16(ny.to_i64() - win_y.to_i64()),
+        w: clamp_i16(nw.to_i64()),
+        h: clamp_i16(nh.to_i64()),
+    }
+}
+
+fn has_iface(ifaces: Vec<str>, target: str) -> bool {
+    for i in 0..ifaces.len() {
+        if ifaces[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+fn get_accessible_name(mut conn: BusConn, bus: str, path: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let t = CallTarget { dest: bus.clone(), path: path.clone(), iface: IFACE_ACCESSIBLE, member: "Name" }
+    match try conn.get_property(t) {
+        .Ok(v) => v.as_str() ?? "",
+        .Err(_) => "",
+    }
+}
+
+fn get_accessible_role_name(mut conn: BusConn, bus: str, path: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let t = CallTarget { dest: bus.clone(), path: path.clone(), iface: IFACE_ACCESSIBLE, member: "GetRoleName" }
+    match try conn.call(t, "", []) {
+        .Ok(reply) => {
+            let r = Reader.new(reply.body, reply.little_endian)
+            r.read_str() ?? ""
+        }
+        .Err(_) => "",
+    }
+}
+
+fn get_accessible_interfaces(mut conn: BusConn, bus: str, path: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let t = CallTarget { dest: bus.clone(), path: path.clone(), iface: IFACE_ACCESSIBLE, member: "GetInterfaces" }
+    match try conn.call(t, "", []) {
+        .Ok(reply) => {
+            let r = Reader.new(reply.body, reply.little_endian)
+            r.read_str_array() ?? []
+        }
+        .Err(_) => [],
+    }
+}
+
+fn get_accessible_state(mut conn: BusConn, bus: str, path: str) -> Vec<u32>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let t = CallTarget { dest: bus.clone(), path: path.clone(), iface: IFACE_ACCESSIBLE, member: "GetState" }
+    match try conn.call(t, "", []) {
+        .Ok(reply) => {
+            let r = Reader.new(reply.body, reply.little_endian)
+            r.read_u32_array() ?? []
+        }
+        .Err(_) => [],
+    }
+}
+
+fn get_component_extents(mut conn: BusConn, bus: str, path: str) -> Option<(i32, i32, i32, i32)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let w = Writer.new()
+    w.write_u32(0u32) // ATSPI_COORD_TYPE_SCREEN
+    let body = w.into_vec()
+    let t = CallTarget { dest: bus.clone(), path: path.clone(), iface: IFACE_COMPONENT, member: "GetExtents" }
+    match try conn.call(t, "u", body.view_of()) {
+        .Ok(reply) => {
+            let r = Reader.new(reply.body, reply.little_endian)
+            match try r.read_iiii() {
+                .Ok(rect) => .Some(rect),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+fn get_text_contents(mut conn: BusConn, bus: str, path: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let w = Writer.new()
+    w.write_i32(0i32)
+    w.write_i32(-1i32)
+    let body = w.into_vec()
+    let t = CallTarget { dest: bus.clone(), path: path.clone(), iface: IFACE_TEXT, member: "GetText" }
+    match try conn.call(t, "ii", body.view_of()) {
+        .Ok(reply) => {
+            let r = Reader.new(reply.body, reply.little_endian)
+            r.read_str() ?? ""
+        }
+        .Err(_) => "",
+    }
+}
+
+fn get_children_of(mut conn: BusConn, bus: str, path: str) -> Vec<NodeAddr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let out: Vec<NodeAddr> = []
+    let t_children = CallTarget { dest: bus.clone(), path: path.clone(), iface: IFACE_ACCESSIBLE, member: "GetChildren" }
+    if (try conn.call(t_children, "", [])) is .Ok(reply) {
+        let r = Reader.new(reply.body, reply.little_endian)
+        if (try r.read_so_array()) is .Ok(pairs) {
+            for i in 0..pairs.len() {
+                let (cbus, cpath) = pairs[i]
+                let eff_bus = if cbus.is_empty() { bus.clone() } else { cbus.clone() }
+                if !cpath.is_empty() && cpath != ATSPI_NULL_PATH {
+                    out.push(NodeAddr { bus: eff_bus, path: cpath.clone() })
+                }
+            }
+            return out
+        }
+    }
+
+    // Fallback: ChildCount + GetChildAtIndex(i).
+    let t_count = CallTarget { dest: bus.clone(), path: path.clone(), iface: IFACE_ACCESSIBLE, member: "ChildCount" }
+    let count: i32 = match try conn.get_property(t_count) {
+        .Ok(v) => v.as_i32() ?? 0i32,
+        .Err(_) => 0i32,
+    }
+    let limit = if count > 256i32 { 256i32 } else { count }
+    let idx: i32 = 0i32
+    while idx < limit {
+        let w = Writer.new()
+        w.write_i32(idx)
+        let body = w.into_vec()
+        let t_at = CallTarget { dest: bus.clone(), path: path.clone(), iface: IFACE_ACCESSIBLE, member: "GetChildAtIndex" }
+        if (try conn.call(t_at, "i", body.view_of())) is .Ok(reply) {
+            let r = Reader.new(reply.body, reply.little_endian)
+            if (try r.read_so()) is .Ok((cbus, cpath)) {
+                let eff_bus = if cbus.is_empty() { bus.clone() } else { cbus.clone() }
+                if !cpath.is_empty() && cpath != ATSPI_NULL_PATH {
+                    out.push(NodeAddr { bus: eff_bus, path: cpath.clone() })
+                }
+            }
+        }
+        idx += 1i32
+    }
+    out
+}
+
+/// Discover all accessible Linux desktop windows via AT-SPI2.
+/// Gracefully returns an empty list if no AT-SPI2 / D-Bus session bus is available.
+pub fn list_windows() -> Vec<axon.core.TargetInfo>
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let out: Vec<axon.core.TargetInfo> = []
+    let .Some(bus_addr) = discover_atspi_bus_address() else {
+        return out
+    }
+    let .Ok(conn) = (try BusConn.connect(bus_addr)) else {
+        return out
+    }
+    let apps = get_children_of(mut conn, ATSPI_REGISTRY_BUS, ATSPI_ROOT_PATH)
+    for ai in 0..apps.len() {
+        let app = apps[ai]
+        let app_name = get_accessible_name(mut conn, app.bus, app.path)
+        let safe_app = if app_name.is_empty() { "app" } else { app_name }
+        let wins = get_children_of(mut conn, app.bus, app.path)
+        for wi in 0..wins.len() {
+            let win = wins[wi]
+            let title = get_accessible_name(mut conn, win.bus, win.path)
+            let eff_title = if title.is_empty() { safe_app.clone() } else { title }
+            out.push(axon.core.TargetInfo {
+                id: format_window_id(win.bus, win.path),
+                kind: "win",
+                title: eff_title,
+                url: "atspi://${safe_app}",
+            })
+        }
+    }
+    conn.close()
+    out
+}
+
+struct WalkItem {
+    addr: NodeAddr
+    parent_idx: u32
+    depth: u32
+}
+
+/// Capture an AT-SPI2 window's accessibility tree into the flat SoA `axon.core.Snapshot`
+/// along with its `backend_id -> NodeAddr` map for O(1) action dispatch.
+pub fn capture_window_snapshot_with_map(target_id: str, next_gen: u32) -> WindowCapture
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { axon.core.DriverError }
+{
+    let .Some(bus_addr) = discover_atspi_bus_address() else {
+        fail axon.core.DriverError { code: "atspi_unavailable", detail: "no AT-SPI2 bus address available" }
+    }
+    let win_addr = parse_window_id(target_id)?
+    let conn = BusConn.connect(bus_addr)?
+    defer conn.close()
+
+    let title = get_accessible_name(mut conn, win_addr.bus, win_addr.path)
+    let win_x: i32 = 0i32
+    let win_y: i32 = 0i32
+    let win_w: i32 = 1280i32
+    let win_h: i32 = 720i32
+    if get_component_extents(mut conn, win_addr.bus, win_addr.path) is .Some((x, y, w, h)) {
+        win_x = x
+        win_y = y
+        if w > 0i32 { win_w = w }
+        if h > 0i32 { win_h = h }
+    }
+
+    let vw = if win_w > 65535i32 { 65535u16 } else if win_w > 0i32 { win_w.to_u16() } else { 1280u16 }
+    let vh = if win_h > 65535i32 { 65535u16 } else if win_h > 0i32 { win_h.to_u16() } else { 720u16 }
+    let snap = axon.core.Snapshot.new(
+        next_gen,
+        target_id,
+        title,
+        "atspi://${win_addr.bus}",
+        vw,
+        vh,
+        0u32,
+        0u32,
+    )
+    let nodes = Map.new<u64, NodeAddr>()
+
+    let root_bid = node_backend_id(win_addr.bus, win_addr.path)
+    let root_idx = snap.add_node(
+        axon.core.NONE_IDX,
+        axon.core.ROLE_ROOT,
+        axon.core.FLAG_VISIBLE | axon.core.FLAG_IN_VIEWPORT,
+        axon.core.RectI16 { x: 0i16, y: 0i16, w: clamp_i16(win_w.to_i64()), h: clamp_i16(win_h.to_i64()) },
+        root_bid,
+        snap.title,
+        "",
+        "",
+    )
+    nodes.insert(root_bid, NodeAddr { bus: win_addr.bus.clone(), path: win_addr.path.clone() })
+
+    let stack: Vec<WalkItem> = []
+    let root_children = get_children_of(mut conn, win_addr.bus, win_addr.path)
+    let rc = root_children.len()
+    while rc > 0u64 {
+        rc -= 1u64
+        let ch = root_children[rc]
+        stack.push(WalkItem {
+            addr: NodeAddr { bus: ch.bus.clone(), path: ch.path.clone() },
+            parent_idx: root_idx,
+            depth: 1u32,
+        })
+    }
+
+    while !stack.is_empty() && snap.node_count() < MAX_SNAPSHOT_NODES {
+        let item = stack.pop() ?? break
+        if item.depth > MAX_SNAPSHOT_DEPTH {
+            continue
+        }
+        let state_words = get_accessible_state(mut conn, item.addr.bus, item.addr.path)
+        if !state_words.is_empty() && has_state_bit(state_words, STATE_DEFUNCT) {
+            continue
+        }
+
+        let role_name = get_accessible_role_name(mut conn, item.addr.bus, item.addr.path)
+        let role = map_atspi_role(role_name)
+        let ifaces = get_accessible_interfaces(mut conn, item.addr.bus, item.addr.path)
+        let has_action = has_iface(ifaces, IFACE_ACTION)
+        let has_editable = has_iface(ifaces, IFACE_EDITABLE_TEXT)
+        let has_text = has_iface(ifaces, IFACE_TEXT)
+        let has_comp = has_iface(ifaces, IFACE_COMPONENT)
+
+        let name = get_accessible_name(mut conn, item.addr.bus, item.addr.path).trim()
+        let val = ""
+        if has_text && (role == axon.core.ROLE_INPUT || has_editable) {
+            val = get_text_contents(mut conn, item.addr.bus, item.addr.path)
+        } else if has_text && name.is_empty() && (role == axon.core.ROLE_TEXT || role == axon.core.ROLE_HEADING) {
+            name = get_text_contents(mut conn, item.addr.bus, item.addr.path).trim()
+        }
+
+        let flags = map_atspi_states(state_words, role, NodeCaps { has_action, has_editable })
+        let bounds = axon.core.RectI16.empty()
+        if has_comp {
+            if get_component_extents(mut conn, item.addr.bus, item.addr.path) is .Some((nx, ny, nw, nh)) {
+                bounds = relative_bounds(nx, ny, nw, nh, win_x, win_y)
+            }
+        }
+
+        let is_wrapper = (role == axon.core.ROLE_REGION || role == axon.core.ROLE_GENERIC)
+            && name.is_empty()
+            && val.is_empty()
+            && (flags & axon.core.FLAG_INTERACTIVE) == 0u16
+
+        let next_parent = item.parent_idx
+        if !is_wrapper {
+            let bid = node_backend_id(item.addr.bus, item.addr.path)
+            let node_idx = snap.add_node(
+                item.parent_idx,
+                role,
+                flags,
+                bounds,
+                bid,
+                name,
+                val,
+                "",
+            )
+            nodes.insert(bid, NodeAddr { bus: item.addr.bus.clone(), path: item.addr.path.clone() })
+            next_parent = node_idx
+        }
+
+        let kids = get_children_of(mut conn, item.addr.bus, item.addr.path)
+        let kc = kids.len()
+        while kc > 0u64 {
+            kc -= 1u64
+            let ch = kids[kc]
+            stack.push(WalkItem {
+                addr: NodeAddr { bus: ch.bus.clone(), path: ch.path.clone() },
+                parent_idx: next_parent,
+                depth: item.depth + 1u32,
+            })
+        }
+    }
+
+    snap.finalize()
+    WindowCapture { snap, nodes }
+}
+
+/// Capture an AT-SPI2 window snapshot (convenience wrapper discarding the node address map).
+pub fn capture_window_snapshot(target_id: str, next_gen: u32) -> axon.core.Snapshot
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { axon.core.DriverError }
+{
+    let cap = capture_window_snapshot_with_map(target_id, next_gen)?
+    cap.snap
+}
+
+fn snapshot_contains_text(snap: axon.core.Snapshot, needle: str) -> bool {
+    let want = needle.lower()
+    if want.is_empty() {
+        return true
+    }
+    for i in 0..snap.node_count() {
+        let idx = i.to_u32()
+        if snap.name_of(idx).lower().contains(want) || snap.val_of(idx).lower().contains(want) {
+            return true
+        }
+    }
+    false
+}
+
+fn sleep_ms_via_poll(ms: u64) -> bool needs { std.sys.Poll } {
+    if ms == 0u64 {
+        return true
+    }
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let waited = match try std.sys.Poll.wait(mut poller, mut events, .Some(ms * 1_000_000u64)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let closed = match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    waited && closed
+}
+
+fn resolve_node_addr(
+    snap: axon.core.Snapshot,
+    nodes: Map<u64, NodeAddr>,
+    ref_handle: str,
+) -> NodeAddr
+    fails { axon.core.DriverError }
+{
+    let idx = snap.find_by_ref(ref_handle)
+    if idx == axon.core.NONE_IDX {
+        fail axon.core.DriverError {
+            code: "unknown_ref",
+            detail: "ref ${ref_handle} not found in native snapshot gen:${snap.gen}",
+        }
+    }
+    let bid = snap.backend_ids[idx.to_u64()]
+    match try nodes.get(bid) {
+        .Ok(addr) => NodeAddr { bus: addr.bus.clone(), path: addr.path.clone() },
+        .Err(_) => fail axon.core.DriverError {
+            code: "native_node_missing",
+            detail: "AT-SPI2 object path missing for ${ref_handle}",
+        },
+    }
+}
+
+/// Execute one `axon.core.Step` against a native AT-SPI2 window.
+pub fn exec_window_step(
+    target_id: str,
+    step: axon.core.Step,
+    snap: axon.core.Snapshot,
+    nodes: Map<u64, NodeAddr>,
+)
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { axon.core.DriverError }
+{
+    match step {
+        .Click { target, .. } | .IfPresentClick { target } => {
+            let addr = resolve_node_addr(snap, nodes, target)?
+            let .Some(bus_addr) = discover_atspi_bus_address() else {
+                fail axon.core.DriverError { code: "atspi_unavailable", detail: "no AT-SPI2 bus address available" }
+            }
+            let conn = BusConn.connect(bus_addr)?
+            defer conn.close()
+            let w = Writer.new()
+            w.write_i32(0i32)
+            let body = w.into_vec()
+            let t = CallTarget { dest: addr.bus.clone(), path: addr.path.clone(), iface: IFACE_ACTION, member: "DoAction" }
+            let reply = conn.call(t, "i", body.view_of())?
+            let r = Reader.new(reply.body, reply.little_endian)
+            let ok = r.next_bool() ?? true
+            if !ok {
+                fail axon.core.DriverError {
+                    code: "atspi_action_failed",
+                    detail: "DoAction(0) returned false for ${target} (${addr.path})",
+                }
+            }
+        }
+        .Fill { target, value } => {
+            let addr = resolve_node_addr(snap, nodes, target)?
+            let .Some(bus_addr) = discover_atspi_bus_address() else {
+                fail axon.core.DriverError { code: "atspi_unavailable", detail: "no AT-SPI2 bus address available" }
+            }
+            let conn = BusConn.connect(bus_addr)?
+            defer conn.close()
+            let w = Writer.new()
+            w.write_str(value)
+            let body = w.into_vec()
+            let t = CallTarget { dest: addr.bus.clone(), path: addr.path.clone(), iface: IFACE_EDITABLE_TEXT, member: "SetTextContents" }
+            let reply = conn.call(t, "s", body.view_of())?
+            let r = Reader.new(reply.body, reply.little_endian)
+            let ok = r.next_bool() ?? true
+            if !ok {
+                fail axon.core.DriverError {
+                    code: "atspi_fill_failed",
+                    detail: "SetTextContents returned false for ${target} (${addr.path})",
+                }
+            }
+        }
+        .WaitText { text, timeout_ms } => {
+            let deadline_ns = std.sys.Clock.now() + (timeout_ms * 1_000_000u64)
+            let gen = snap.gen
+            while true {
+                let live = capture_window_snapshot_with_map(target_id, gen)?
+                if snapshot_contains_text(live.snap, text) {
+                    return
+                }
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    fail axon.core.DriverError {
+                        code: "wait_timeout",
+                        detail: "text '${text}' did not appear in native window within ${timeout_ms}ms",
+                    }
+                }
+                let rem_ms = (deadline_ns - now) / 1_000_000u64
+                let _ = sleep_ms_via_poll(if rem_ms < 50u64 { rem_ms } else { 50u64 })
+            }
+        }
+        .Goto { .. } => {
+            fail axon.core.DriverError {
+                code: "unsupported_native_step",
+                detail: "step 'goto' is only supported on browser @tab targets, not native @win targets",
+            }
+        }
+        .Select { .. } => {
+            fail axon.core.DriverError {
+                code: "unsupported_native_step",
+                detail: "step 'select' is not yet supported on native @win targets; use 'click' on menu/list items",
+            }
+        }
+        .Press { .. } => {
+            fail axon.core.DriverError {
+                code: "unsupported_native_step",
+                detail: "step 'press' is not yet supported on native @win targets",
+            }
+        }
+        .Scroll { .. } => {
+            fail axon.core.DriverError {
+                code: "unsupported_native_step",
+                detail: "step 'scroll' is not yet supported on native @win targets",
+            }
+        }
+    }
+}

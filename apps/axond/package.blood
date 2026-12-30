@@ -4,5 +4,6 @@ Package {
     deps: [
         Dep { name: "axon.core", source: .Path { path: "../../pkg/core" }, caps: [] }
         Dep { name: "axon.cdp", source: .Path { path: "../../pkg/cdp" }, caps: [.Net, .Process, .Clock, .Random, .Scheduler] }
+        Dep { name: "axon.native", source: .Path { path: "../../pkg/native" }, caps: [.Net, .Clock, .Env, .Scheduler] }
     ]
 }

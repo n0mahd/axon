@@ -1,0 +1,8 @@
+namespace axon.native
+
+/// Public facade for the Linux AT-SPI2 / D-Bus native desktop accessibility driver.
+/// Exposes pure Blood D-Bus 1.0 wire protocol (`dbus.blood`) and AT-SPI2 tree collection
+/// and action execution (`atspi.blood`) targeting `axon.core.Snapshot`.
+pub fn driver_name() -> str {
+    "axon.native/atspi2"
+}

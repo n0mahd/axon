@@ -1,0 +1,126 @@
+namespace axon.native
+
+test "dbus wire writer and reader round-trip primitives, strings, and a(so)" {
+    let w = Writer.new()
+    w.write_u8(7u8)
+    w.write_u32(0x1234_5678u32)
+    w.write_i32(-42i32)
+    w.write_bool(true)
+    w.write_str("hello atspi")
+    w.write_sig("a(so)")
+    let raw = w.into_vec()
+
+    let r = Reader.new(raw, true)
+    let b = r.read_u8() catch { _ => { assert false; return } }
+    let u = r.next_u32() catch { _ => { assert false; return } }
+    let i = r.next_i32() catch { _ => { assert false; return } }
+    let fl = r.next_bool() catch { _ => { assert false; return } }
+    let s = r.read_str() catch { _ => { assert false; return } }
+    let sig = r.read_sig() catch { _ => { assert false; return } }
+
+    assert b == 7u8
+    assert u == 0x1234_5678u32
+    assert i == -42i32
+    assert fl
+    assert s == "hello atspi"
+    assert sig == "a(so)"
+}
+
+test "dbus method call encode and decode_message round-trip preserves header and body" {
+    let bw = Writer.new()
+    bw.write_str("org.a11y.atspi.Accessible")
+    bw.write_str("Name")
+    let body = bw.into_vec()
+
+    let target = CallTarget {
+        dest: ":1.42",
+        path: "/org/a11y/atspi/accessible/10",
+        iface: "org.freedesktop.DBus.Properties",
+        member: "Get",
+    }
+    let wire = encode_method_call(9u32, target, "ss", body.view_of())
+    let msg = decode_message(wire) catch { _ => { assert false; return } }
+    assert msg.little_endian
+    assert msg.msg_type == MSG_METHOD_CALL
+    assert msg.serial == 9u32
+    assert msg.signature == "ss"
+
+    let br = Reader.new(msg.body, msg.little_endian)
+    let iface = br.read_str() catch { _ => { assert false; return } }
+    let prop = br.read_str() catch { _ => { assert false; return } }
+    assert iface == "org.a11y.atspi.Accessible"
+    assert prop == "Name"
+}
+
+test "dbus address parser handles unix:path, percent decoding, and unix:abstract" {
+    let a1 = parse_bus_address("unix:path=/run/user/1000/at-spi/bus_0,guid=abc123") catch { _ => { assert false; return } }
+    assert !a1.is_abstract
+    assert a1.path == "/run/user/1000/at-spi/bus_0"
+
+    let a2 = parse_bus_address("unix:path=/tmp/my%20bus.sock") catch { _ => { assert false; return } }
+    assert !a2.is_abstract
+    assert a2.path == "/tmp/my bus.sock"
+
+    let a3 = parse_bus_address("unix:abstract=/tmp/dbus-xyz,guid=999") catch { _ => { assert false; return } }
+    assert a3.is_abstract
+    assert a3.path == "/tmp/dbus-xyz"
+
+    let bad = try parse_bus_address("tcp:host=127.0.0.1,port=1234")
+    assert bad is .Err(_)
+}
+
+test "window id formatting and parsing handles unique D-Bus names with colons" {
+    let wid = format_window_id(":1.42", "/org/a11y/atspi/accessible/2147483650")
+    assert wid == ":1.42:/org/a11y/atspi/accessible/2147483650"
+
+    let parsed = parse_window_id(wid) catch { _ => { assert false; return } }
+    assert parsed.bus == ":1.42"
+    assert parsed.path == "/org/a11y/atspi/accessible/2147483650"
+
+    let bad = try parse_window_id("not-a-window-id")
+    assert bad is .Err(_)
+}
+
+test "AT-SPI2 role and state mapping produces expected axon.core roles and flags" {
+    assert map_atspi_role("push button") == axon.core.ROLE_BUTTON
+    assert map_atspi_role("entry") == axon.core.ROLE_INPUT
+    assert map_atspi_role("text") == axon.core.ROLE_INPUT
+    assert map_atspi_role("check box") == axon.core.ROLE_CHECKBOX
+    assert map_atspi_role("combo box") == axon.core.ROLE_SELECT
+    assert map_atspi_role("heading") == axon.core.ROLE_HEADING
+    assert map_atspi_role("dialog") == axon.core.ROLE_DIALOG
+    assert map_atspi_role("label") == axon.core.ROLE_TEXT
+
+    let word0 = (1u32 << STATE_VISIBLE) | (1u32 << STATE_SHOWING) | (1u32 << STATE_ENABLED) | (1u32 << STATE_CHECKED)
+    let fl = map_atspi_states([word0], axon.core.ROLE_CHECKBOX, NodeCaps { has_action: true, has_editable: false })
+    assert (fl & axon.core.FLAG_VISIBLE) != 0u16
+    assert (fl & axon.core.FLAG_IN_VIEWPORT) != 0u16
+    assert (fl & axon.core.FLAG_INTERACTIVE) != 0u16
+    assert (fl & axon.core.FLAG_CHECKED) != 0u16
+    assert (fl & axon.core.FLAG_DISABLED) == 0u16
+
+    // Disabled button: visible & showing, but neither ENABLED nor SENSITIVE.
+    let disabled_w0 = (1u32 << STATE_VISIBLE) | (1u32 << STATE_SHOWING)
+    let dfl = map_atspi_states([disabled_w0], axon.core.ROLE_BUTTON, NodeCaps { has_action: true, has_editable: false })
+    assert (dfl & axon.core.FLAG_DISABLED) != 0u16
+}
+
+test "node_backend_id is deterministic and distinct across object paths" {
+    let id1 = node_backend_id(":1.5", "/org/a11y/atspi/accessible/1")
+    let id2 = node_backend_id(":1.5", "/org/a11y/atspi/accessible/1")
+    let id3 = node_backend_id(":1.5", "/org/a11y/atspi/accessible/2")
+    assert id1 != 0u64
+    assert id1 == id2
+    assert id1 != id3
+}
+
+test "relative_bounds clamps INT32_MIN extents without integer overflow" {
+    let b1 = relative_bounds(-2147483648i32, -2147483648i32, 100i32, 40i32, 100i32, 50i32)
+    assert b1.x == -32768i16
+    assert b1.y == -32768i16
+    assert b1.w == 100i16
+    assert b1.h == 40i16
+
+    let b2 = relative_bounds(150i32, 90i32, 0i32, 0i32, 100i32, 50i32)
+    assert b2 == axon.core.RectI16.empty()
+}
