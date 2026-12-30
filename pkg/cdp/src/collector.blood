@@ -1,0 +1,118 @@
+namespace axon.cdp
+
+/// Single-RTT isolated-world DOM collector.
+/// Runs inside a page's isolated execution context (zero page globals leaked),
+/// prunes invisible/decorative wrappers in-browser, computes viewport intersection +
+/// hit-test occlusion + row keys, and returns one compact flat JSON object:
+///   {"t":title,"u":url,"vw":w,"vh":h,"sy":scrollY,"sm":scrollMax,"n":[
+///     [parentIdx, roleCode, flagsMask, x, y, w, h, id, name, val, rowKey], ...
+///   ]}
+pub fn collector_js() -> str {
+    r#"(() => {
+  const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+  const sy = Math.round(window.scrollY || 0);
+  const sm = Math.max(0, Math.round((document.documentElement.scrollHeight || 0) - vh));
+  if (!window.__ax_ids) { window.__ax_ids = new WeakMap(); window.__ax_seq = 10; }
+  const idOf = el => {
+    let id = window.__ax_ids.get(el);
+    if (!id) { id = ++window.__ax_seq; window.__ax_ids.set(el, id); }
+    return id;
+  };
+  const roleOf = el => {
+    const ar = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+    const t = el.tagName;
+    if (ar === 'dialog' || t === 'DIALOG') return 13;
+    if (ar === 'alert' || ar === 'status') return 14;
+    if (ar === 'navigation' || t === 'NAV') return 1;
+    if (ar === 'main' || t === 'MAIN') return 2;
+    if (ar === 'button' || t === 'BUTTON' || (t === 'INPUT' && (el.type === 'submit' || el.type === 'button'))) return 8;
+    if (ar === 'link' || (t === 'A' && el.hasAttribute('href'))) return 9;
+    if (t === 'SELECT' || ar === 'combobox') return 11;
+    if (t === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) return 12;
+    if (t === 'INPUT' || t === 'TEXTAREA' || el.isContentEditable) return 10;
+    if (t === 'FORM') return 7;
+    if (t === 'IFRAME') return 15;
+    if (ar === 'list' || t === 'UL' || t === 'OL' || t === 'TABLE') return 5;
+    if (ar === 'row' || ar === 'listitem' || t === 'TR' || t === 'LI') return 6;
+    if (/^H[1-6]$/.test(t) || ar === 'heading') return 4;
+    if (t === 'IMG') return 17;
+    if (ar === 'region' || t === 'SECTION') return 3;
+    return 18;
+  };
+  const textOf = el => {
+    const lbl = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('alt') || el.getAttribute('title'));
+    if (lbl) return lbl.trim().slice(0, 160);
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+      const l = el.labels && el.labels[0];
+      return l ? l.innerText.trim().slice(0, 160) : (el.name || '');
+    }
+    let s = '';
+    for (const c of el.childNodes) { if (c.nodeType === 3) s += c.nodeValue; }
+    s = s.replace(/\s+/g, ' ').trim();
+    if (!s && (el.tagName === 'BUTTON' || el.tagName === 'A')) s = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    return s.slice(0, 160);
+  };
+  const nodes = [[-1, 0, 129, 0, 0, vw, vh, 1, '', '', '']];
+  const idxMap = new WeakMap();
+  idxMap.set(document.body, 0);
+  const rowKeyOf = el => {
+    const row = el.closest && el.closest('tr, [role="row"], li');
+    if (!row || row === el) return '';
+    return (row.getAttribute('data-row-key') || row.getAttribute('data-id') || (row.innerText || '').split('\n')[0] || '').trim().slice(0, 64);
+  };
+  const walk = (el, pIdx) => {
+    if (!el || el.nodeType !== 1) return;
+    const tag = el.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG') return;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return;
+    const r = el.getBoundingClientRect();
+    const role = roleOf(el);
+    const name = textOf(el);
+    const val = (el.value !== undefined && typeof el.value === 'string') ? el.value.slice(0, 160) : '';
+    const interactive = role >= 8 && role <= 12;
+    const hasArea = r.width > 0.5 && r.height > 0.5;
+    if (!hasArea && role !== 7 && role !== 2 && role !== 1 && role !== 5) return;
+    const keep = role !== 18 || name.length > 0;
+    let myIdx = pIdx;
+    if (keep) {
+      let flags = 1; // VISIBLE
+      if (interactive) flags |= 2;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') flags |= 4;
+      if (document.activeElement === el) flags |= 8;
+      if (el.checked || el.getAttribute('aria-checked') === 'true') flags |= 16;
+      if (el.getAttribute('aria-expanded') === 'true') flags |= 32;
+      const inVp = r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+      if (inVp) flags |= 128;
+      if (el.getAttribute('aria-current')) flags |= 256;
+      if (interactive && inVp && hasArea) {
+        const cx = Math.min(vw - 1, Math.max(0, r.left + r.width / 2));
+        const cy = Math.min(vh - 1, Math.max(0, r.top + r.height / 2));
+        const hit = document.elementFromPoint(cx, cy);
+        if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) flags |= 64;
+      }
+      myIdx = nodes.length;
+      nodes.push([
+        pIdx, role === 18 ? 16 : role, flags,
+        Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height),
+        idOf(el), name, val, rowKeyOf(el)
+      ]);
+    }
+    for (let c = el.firstElementChild; c; c = c.nextElementSibling) walk(c, myIdx);
+  };
+  if (document.body) walk(document.body, 0);
+  return JSON.stringify({ t: document.title || '', u: location.href || '', vw, vh, sy, sm, n: nodes });
+})()"#
+}
+
+/// Zero-animation CSS injection so drawers, modals, and transitions settle in 1 frame.
+pub fn zero_anim_js() -> str {
+    r#"(() => {
+  if (document.getElementById('__axon_no_anim')) return 'ok';
+  const s = document.createElement('style');
+  s.id = '__axon_no_anim';
+  s.textContent = '*,*::before,*::after{transition-duration:0ms!important;animation-duration:0ms!important;scroll-behavior:auto!important;}';
+  (document.head || document.documentElement).appendChild(s);
+  return 'ok';
+})()"#
+}

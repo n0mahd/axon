@@ -1,0 +1,103 @@
+namespace axon.core
+
+/// Triple-guarded @ref token: binds a short LLM handle (@b2) to
+/// snapshot generation + backend node ID + structural fingerprint.
+pub struct GuardedRef {
+    pub handle: str
+    pub gen: u32
+    pub backend_id: u64
+    pub fingerprint: u64
+    pub role: u8
+    pub name: str
+    pub row_key: str
+}
+
+/// Result of verifying a GuardedRef against the live snapshot before executing an action.
+pub enum RefCheck {
+    Valid { node_idx: u32, cx: i32, cy: i32 }
+    StaleMissing { handle: str, expected_name: str }
+    StaleShifted { handle: str, expected_name: str, actual_name: str, actual_row: str }
+    Occluded { handle: str, blocker_handle: str, blocker_name: str }
+    Disabled { handle: str, name: str }
+}
+
+/// Snapshot a GuardedRef from a finalized Snapshot by its handle (e.g., "@b2").
+pub fn resolve_ref(snap: Snapshot, handle: str) -> Option<GuardedRef> {
+    let idx = snap.find_by_ref(handle)
+    if idx == NONE_IDX {
+        return .None
+    }
+    let i = idx.to_u64()
+    .Some(GuardedRef {
+        handle: handle.clone(),
+        gen: snap.gen,
+        backend_id: snap.backend_ids[i],
+        fingerprint: snap.fingerprints[i],
+        role: snap.roles[i],
+        name: snap.name_of(idx),
+        row_key: snap.row_key_of(idx),
+    })
+}
+
+/// Verify a GuardedRef against the current live Snapshot before clicking/filling.
+/// Prevents acting on deleted nodes, shifted list rows, disabled controls, or occluded targets.
+pub fn verify_ref(target: GuardedRef, live: Snapshot, force: bool) -> RefCheck {
+    let idx = live.find_by_backend_id(target.backend_id)
+    if idx == NONE_IDX {
+        return .StaleMissing {
+            handle: target.handle.clone(),
+            expected_name: target.name.clone(),
+        }
+    }
+
+    let i = idx.to_u64()
+    if live.fingerprints[i] != target.fingerprint {
+        return .StaleShifted {
+            handle: target.handle.clone(),
+            expected_name: target.name.clone(),
+            actual_name: live.name_of(idx),
+            actual_row: live.row_key_of(idx),
+        }
+    }
+
+    let fl = live.flags[i]
+    if !force && (fl & FLAG_OCCLUDED) != 0u16 {
+        let b_idx = live.blocker_idx[i]
+        let b_handle = if b_idx != NONE_IDX { live.ref_handles[b_idx.to_u64()].clone() } else { "unknown" }
+        let b_name = if b_idx != NONE_IDX { live.name_of(b_idx) } else { "overlay" }
+        return .Occluded {
+            handle: target.handle.clone(),
+            blocker_handle: b_handle,
+            blocker_name: b_name,
+        }
+    }
+
+    if !force && (fl & FLAG_DISABLED) != 0u16 {
+        return .Disabled {
+            handle: target.handle.clone(),
+            name: live.name_of(idx),
+        }
+    }
+
+    let rect = live.bounds[i]
+    .Valid {
+        node_idx: idx,
+        cx: rect.center_x(),
+        cy: rect.center_y(),
+    }
+}
+
+/// Format a RefCheck failure into a concise, actionable 1-line diagnostic for agents.
+pub fn format_ref_error(chk: RefCheck) -> str {
+    match chk {
+        .Valid { .. } => "ok",
+        .StaleMissing { handle, expected_name } =>
+            "err stale_ref ${handle} \"${expected_name}\" no longer exists (take fresh snap)",
+        .StaleShifted { handle, expected_name, actual_name, actual_row } =>
+            "err stale_shifted ${handle} expected \"${expected_name}\" but node is now \"${actual_name}\" (row \"${actual_row}\")",
+        .Occluded { handle, blocker_handle, blocker_name } =>
+            "err occluded ${handle} blocked by ${blocker_handle} \"${blocker_name}\" (dismiss ${blocker_handle} or pass --force)",
+        .Disabled { handle, name } =>
+            "err disabled ${handle} \"${name}\" is disabled",
+    }
+}

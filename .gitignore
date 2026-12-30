@@ -1,0 +1,8 @@
+.blood/
+dist/
+target/
+*.sock
+*.out
+*.png
+*.webp
+.DS_Store

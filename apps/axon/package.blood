@@ -1,0 +1,7 @@
+Package {
+    name: "axon.cli"
+    entry: "axon.cli.main"
+    deps: [
+        Dep { name: "axon.core", source: .Path { path: "../../pkg/core" }, caps: [] }
+    ]
+}

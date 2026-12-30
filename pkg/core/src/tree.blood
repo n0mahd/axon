@@ -1,0 +1,405 @@
+namespace axon.core
+
+/// Sentinel index for "no node" in flat integer SoA arrays.
+pub const NONE_IDX: u32 = 0xFFFF_FFFFu32
+
+// Compact 1-byte semantic roles (shared across Browser CDP and Native OS AX).
+pub const ROLE_ROOT: u8 = 0
+pub const ROLE_NAV: u8 = 1
+pub const ROLE_MAIN: u8 = 2
+pub const ROLE_REGION: u8 = 3
+pub const ROLE_HEADING: u8 = 4
+pub const ROLE_LIST: u8 = 5
+pub const ROLE_ROW: u8 = 6
+pub const ROLE_FORM: u8 = 7
+pub const ROLE_BUTTON: u8 = 8
+pub const ROLE_LINK: u8 = 9
+pub const ROLE_INPUT: u8 = 10
+pub const ROLE_SELECT: u8 = 11
+pub const ROLE_CHECKBOX: u8 = 12
+pub const ROLE_DIALOG: u8 = 13
+pub const ROLE_ALERT: u8 = 14
+pub const ROLE_IFRAME: u8 = 15
+pub const ROLE_TEXT: u8 = 16
+pub const ROLE_IMG: u8 = 17
+pub const ROLE_GENERIC: u8 = 18
+
+// Node state bitmask (u16).
+pub const FLAG_VISIBLE: u16 = 1u16 << 0u16
+pub const FLAG_INTERACTIVE: u16 = 1u16 << 1u16
+pub const FLAG_DISABLED: u16 = 1u16 << 2u16
+pub const FLAG_FOCUSED: u16 = 1u16 << 3u16
+pub const FLAG_CHECKED: u16 = 1u16 << 4u16
+pub const FLAG_EXPANDED: u16 = 1u16 << 5u16
+pub const FLAG_OCCLUDED: u16 = 1u16 << 6u16
+pub const FLAG_IN_VIEWPORT: u16 = 1u16 << 7u16
+pub const FLAG_CURRENT: u16 = 1u16 << 8u16
+pub const FLAG_DIRTY: u16 = 1u16 << 9u16
+
+/// 8-byte compact bounding box (8 nodes per 64-byte cache line).
+@derive(Copy, Eq)
+pub struct RectI16 {
+    pub x: i16
+    pub y: i16
+    pub w: i16
+    pub h: i16
+}
+
+pub fn RectI16.empty() -> RectI16 {
+    RectI16 { x: 0i16, y: 0i16, w: 0i16, h: 0i16 }
+}
+
+pub fn RectI16.center_x(r: RectI16) -> i32 {
+    r.x.to_i32() + (r.w.to_i32() / 2i32)
+}
+
+pub fn RectI16.center_y(r: RectI16) -> i32 {
+    r.y.to_i32() + (r.h.to_i32() / 2i32)
+}
+
+pub fn RectI16.has_area(r: RectI16) -> bool {
+    r.w > 0i16 && r.h > 0i16
+}
+
+/// Offset + length slice into a Snapshot's contiguous UTF-8 string slab.
+@derive(Copy, Eq)
+pub struct Span {
+    pub off: u32
+    pub len: u16
+}
+
+pub fn Span.empty() -> Span {
+    Span { off: 0u32, len: 0u16 }
+}
+
+/// Role metadata helpers for compact agent rendering and ref prefixes.
+pub fn role_tag(role: u8) -> str {
+    match role {
+        0 => "root",
+        1 => "nav",
+        2 => "main",
+        3 => "region",
+        4 => "h",
+        5 => "list",
+        6 => "row",
+        7 => "form",
+        8 => "btn",
+        9 => "link",
+        10 => "input",
+        11 => "select",
+        12 => "check",
+        13 => "dialog",
+        14 => "alert",
+        15 => "iframe",
+        16 => "text",
+        17 => "img",
+        _ => "node",
+    }
+}
+
+/// Single-letter handle prefix for role-typed @refs (@b1, @i1, @a1, @s1, @d1, @m1...).
+pub fn role_ref_prefix(role: u8) -> str {
+    match role {
+        1 => "n",
+        5 => "l",
+        7 => "f",
+        8 => "b",
+        9 => "a",
+        10 => "i",
+        11 => "s",
+        12 => "c",
+        13 => "d",
+        14 => "m",
+        15 => "w",
+        _ => "e",
+    }
+}
+
+pub fn role_wants_ref(role: u8, flags: u16) -> bool {
+    if (flags & FLAG_INTERACTIVE) != 0u16 {
+        return true
+    }
+    match role {
+        1 | 5 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 => true,
+        _ => false,
+    }
+}
+
+/// Cache-resident Structure-of-Arrays snapshot of a browser tab or native window.
+/// All node strings live in one contiguous UTF-8 byte slab (`strings`).
+pub struct Snapshot {
+    pub gen: u32
+    pub target_id: str
+    pub title: str
+    pub url: str
+    pub viewport_w: u16
+    pub viewport_h: u16
+    pub scroll_y: u32
+    pub scroll_max: u32
+
+    pub roles: Vec<u8>
+    pub flags: Vec<u16>
+    pub parents: Vec<u32>
+    pub first_child: Vec<u32>
+    pub next_sibling: Vec<u32>
+    pub bounds: Vec<RectI16>
+    pub name_spans: Vec<Span>
+    pub val_spans: Vec<Span>
+    pub row_key_spans: Vec<Span>
+    pub backend_ids: Vec<u64>
+    pub hashes: Vec<u64>
+    pub fingerprints: Vec<u64>
+    pub ref_handles: Vec<str>
+    pub blocker_idx: Vec<u32>
+    pub strings: std.bytes.Bytes
+}
+
+pub fn Snapshot.new(
+    gen: u32,
+    target_id: str,
+    title: str,
+    url: str,
+    viewport_w: u16,
+    viewport_h: u16,
+    scroll_y: u32,
+    scroll_max: u32,
+) -> Snapshot {
+    Snapshot {
+        gen,
+        target_id: target_id.clone(),
+        title: title.clone(),
+        url: url.clone(),
+        viewport_w,
+        viewport_h,
+        scroll_y,
+        scroll_max,
+        roles: [],
+        flags: [],
+        parents: [],
+        first_child: [],
+        next_sibling: [],
+        bounds: [],
+        name_spans: [],
+        val_spans: [],
+        row_key_spans: [],
+        backend_ids: [],
+        hashes: [],
+        fingerprints: [],
+        ref_handles: [],
+        blocker_idx: [],
+        strings: std.bytes.Bytes.with_capacity(4096),
+    }
+}
+
+pub fn Snapshot.node_count(s: Snapshot) -> u64 {
+    s.roles.len()
+}
+
+pub fn Snapshot.intern_str(mut s: Snapshot, text: str) -> Span {
+    if text.is_empty() {
+        return Span.empty()
+    }
+    let off = s.strings.len().to_u32()
+    let raw_len = text.len()
+    let clamped_len = if raw_len > 65535 { 65535 } else { raw_len }
+    let safe_end = text.floor_char_boundary(clamped_len)
+    s.strings.push_str(text[0..safe_end])
+    Span { off, len: safe_end.to_u16() }
+}
+
+pub fn Snapshot.span_text(s: Snapshot, sp: Span) -> str {
+    if sp.len == 0u16 {
+        return ""
+    }
+    let start = sp.off.to_u64()
+    let end = start + sp.len.to_u64()
+    let all = s.strings.view_of()
+    if end > all.len() {
+        return ""
+    }
+    std.text.from_utf8_slice(all[start..end]) ?? ""
+}
+
+pub fn Snapshot.name_of(s: Snapshot, idx: u32) -> str {
+    s.span_text(s.name_spans[idx.to_u64()])
+}
+
+pub fn Snapshot.val_of(s: Snapshot, idx: u32) -> str {
+    s.span_text(s.val_spans[idx.to_u64()])
+}
+
+pub fn Snapshot.row_key_of(s: Snapshot, idx: u32) -> str {
+    s.span_text(s.row_key_spans[idx.to_u64()])
+}
+
+/// Append a node into the SoA columns and link it to `parent` in O(1) amortized.
+pub fn Snapshot.add_node(
+    mut s: Snapshot,
+    parent: u32,
+    role: u8,
+    flags: u16,
+    bounds: RectI16,
+    backend_id: u64,
+    name: str,
+    val: str,
+    row_key: str,
+) -> u32 {
+    let idx = s.roles.len().to_u32()
+    let name_sp = s.intern_str(name)
+    let val_sp = s.intern_str(val)
+    let row_sp = s.intern_str(row_key)
+
+    s.roles.push(role)
+    s.flags.push(flags)
+    s.parents.push(parent)
+    s.first_child.push(NONE_IDX)
+    s.next_sibling.push(NONE_IDX)
+    s.bounds.push(bounds)
+    s.name_spans.push(name_sp)
+    s.val_spans.push(val_sp)
+    s.row_key_spans.push(row_sp)
+    s.backend_ids.push(backend_id)
+    s.hashes.push(0u64)
+    s.fingerprints.push(0u64)
+    s.ref_handles.push("")
+    s.blocker_idx.push(NONE_IDX)
+
+    if parent != NONE_IDX {
+        let p = parent.to_u64()
+        if s.first_child[p] == NONE_IDX {
+            s.first_child[p] = idx
+        } else {
+            let cur = s.first_child[p]
+            while s.next_sibling[cur.to_u64()] != NONE_IDX {
+                cur = s.next_sibling[cur.to_u64()]
+            }
+            s.next_sibling[cur.to_u64()] = idx
+        }
+    }
+    idx
+}
+
+/// Mark `node` as occluded by `blocker` (e.g., an active modal or toast).
+pub fn Snapshot.set_occluded_by(mut s: Snapshot, node: u32, blocker: u32) {
+    let i = node.to_u64()
+    s.flags[i] = s.flags[i] | FLAG_OCCLUDED
+    s.blocker_idx[i] = blocker
+}
+
+/// Compute structural fingerprints, bottom-up 64-bit Merkle hashes, and role-typed @refs.
+/// Must be called once after building or splicing a snapshot.
+pub fn Snapshot.finalize(mut s: Snapshot) {
+    let n = s.roles.len()
+    if n == 0 {
+        return
+    }
+
+    // 1. Structural fingerprints + compact role-prefixed @refs in document order.
+    let counts: Vec<u32> = Vec.filled(19, 0u32)
+    for i in 0..n {
+        let role = s.roles[i]
+        let fl = s.flags[i]
+        let name = s.span_text(s.name_spans[i])
+        let row_key = s.span_text(s.row_key_spans[i])
+        s.fingerprints[i] = compute_fingerprint(role, name, row_key)
+
+        if role_wants_ref(role, fl) {
+            let slot = if role.to_u64() < 19 { role.to_u64() } else { 18 }
+            counts[slot] = counts[slot] + 1u32
+            let num = counts[slot]
+            let prefix = role_ref_prefix(role)
+            s.ref_handles[i] = "@${prefix}${num}"
+        } else {
+            s.ref_handles[i] = ""
+        }
+    }
+
+    // 2. Bottom-up Merkle hashes via explicit post-order traversal (handles spliced trees too).
+    let order: Vec<u32> = []
+    let stack: Vec<u32> = []
+    stack.push(0u32)
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? 0u32
+        order.push(cur)
+        let ch = s.first_child[cur.to_u64()]
+        while ch != NONE_IDX {
+            stack.push(ch)
+            ch = s.next_sibling[ch.to_u64()]
+        }
+    }
+
+    let k = order.len()
+    while k > 0 {
+        k -= 1
+        let idx = order[k]
+        s.hashes[idx.to_u64()] = s.compute_node_merkle(idx)
+    }
+}
+
+/// Recompute Merkle hashes only along the ancestor chain from `node` to root (O(depth)).
+pub fn Snapshot.rehash_ancestors(mut s: Snapshot, node: u32) {
+    let cur = node
+    while cur != NONE_IDX {
+        s.hashes[cur.to_u64()] = s.compute_node_merkle(cur)
+        cur = s.parents[cur.to_u64()]
+    }
+}
+
+fn Snapshot.compute_node_merkle(s: Snapshot, idx: u32) -> u64 {
+    let i = idx.to_u64()
+    let h = std.hash.Xxh64.new(0x4158_4F4E_5452_4545u64)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    buf.push_byte(s.roles[i])
+    // Ignore transient DIRTY bit in content hash.
+    let stable_flags = s.flags[i] & (0xFFFFu16 ^ FLAG_DIRTY)
+    buf.push_u16_le(stable_flags)
+    buf.push_u64_le(s.backend_ids[i])
+    buf.push_str(s.span_text(s.name_spans[i]))
+    buf.push_byte(0u8)
+    buf.push_str(s.span_text(s.val_spans[i]))
+    buf.push_byte(0u8)
+    buf.push_str(s.span_text(s.row_key_spans[i]))
+    buf.push_byte(0u8)
+
+    let ch = s.first_child[i]
+    while ch != NONE_IDX {
+        buf.push_u64_le(s.hashes[ch.to_u64()])
+        ch = s.next_sibling[ch.to_u64()]
+    }
+    h.update(buf.view_of())
+    h.finish()
+}
+
+pub fn Snapshot.find_by_backend_id(s: Snapshot, backend_id: u64) -> u32 {
+    if backend_id == 0u64 {
+        return NONE_IDX
+    }
+    for i in 0..s.backend_ids.len() {
+        if s.backend_ids[i] == backend_id {
+            return i.to_u32()
+        }
+    }
+    NONE_IDX
+}
+
+pub fn Snapshot.find_by_ref(s: Snapshot, handle: str) -> u32 {
+    for i in 0..s.ref_handles.len() {
+        if s.ref_handles[i] == handle {
+            return i.to_u32()
+        }
+    }
+    NONE_IDX
+}
+
+/// Stable structural fingerprint for anti-stale-click verification:
+/// binds role + accessible name + enclosing row key (e.g., "deploy-key").
+pub fn compute_fingerprint(role: u8, name: str, row_key: str) -> u64 {
+    let h = std.hash.Xxh64.new(0x4158_4F4E_5245_4653u64)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    buf.push_byte(role)
+    buf.push_str(name)
+    buf.push_byte(0x1Fu8)
+    buf.push_str(row_key)
+    h.update(buf.view_of())
+    h.finish()
+}

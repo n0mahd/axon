@@ -1,0 +1,190 @@
+namespace axon.core
+
+priv fn build_sample_settings_page(gen: u32, with_staging_row: bool, modal_blocking: bool) -> Snapshot {
+    let s = Snapshot.new(gen, "tab:2", "Mixtape - Settings", "https://hub.local/settings", 1280u16, 800u16, 0u32, 2400u32)
+    let vis_vp = FLAG_VISIBLE | FLAG_IN_VIEWPORT
+    let int_vp = FLAG_VISIBLE | FLAG_IN_VIEWPORT | FLAG_INTERACTIVE
+
+    let root = s.add_node(NONE_IDX, ROLE_ROOT, vis_vp, RectI16 { x: 0i16, y: 0i16, w: 1280i16, h: 800i16 }, 1u64, "", "", "")
+    let nav = s.add_node(root, ROLE_NAV, vis_vp, RectI16 { x: 0i16, y: 0i16, w: 220i16, h: 800i16 }, 2u64, "Main", "", "")
+    let _ = s.add_node(nav, ROLE_LINK, int_vp, RectI16 { x: 10i16, y: 20i16, w: 180i16, h: 32i16 }, 3u64, "Skills", "", "")
+    let _ = s.add_node(nav, ROLE_LINK, int_vp | FLAG_CURRENT, RectI16 { x: 10i16, y: 60i16, w: 180i16, h: 32i16 }, 4u64, "Secrets", "", "")
+
+    let main = s.add_node(root, ROLE_MAIN, vis_vp, RectI16 { x: 240i16, y: 0i16, w: 1040i16, h: 800i16 }, 5u64, "", "", "")
+    let _ = s.add_node(main, ROLE_HEADING, vis_vp, RectI16 { x: 260i16, y: 24i16, w: 300i16, h: 36i16 }, 6u64, "API Tokens", "", "")
+
+    let list = s.add_node(main, ROLE_LIST, vis_vp, RectI16 { x: 260i16, y: 80i16, w: 800i16, h: 240i16 }, 7u64, "Tokens", "", "")
+    let row1 = s.add_node(list, ROLE_ROW, vis_vp, RectI16 { x: 260i16, y: 80i16, w: 800i16, h: 40i16 }, 8u64, "deploy-key", "", "deploy-key")
+    let _ = s.add_node(row1, ROLE_BUTTON, int_vp, RectI16 { x: 960i16, y: 84i16, w: 80i16, h: 32i16 }, 9u64, "Revoke", "", "deploy-key")
+
+    let row2 = s.add_node(list, ROLE_ROW, vis_vp, RectI16 { x: 260i16, y: 124i16, w: 800i16, h: 40i16 }, 10u64, "ci-runner", "", "ci-runner")
+    let btn_ci = s.add_node(row2, ROLE_BUTTON, int_vp, RectI16 { x: 960i16, y: 128i16, w: 80i16, h: 32i16 }, 11u64, "Revoke", "", "ci-runner")
+
+    if with_staging_row {
+        let row3 = s.add_node(list, ROLE_ROW, vis_vp, RectI16 { x: 260i16, y: 168i16, w: 800i16, h: 40i16 }, 12u64, "staging", "", "staging")
+        let _ = s.add_node(row3, ROLE_BUTTON, int_vp, RectI16 { x: 960i16, y: 172i16, w: 80i16, h: 32i16 }, 13u64, "Revoke", "", "staging")
+        let _ = s.add_node(main, ROLE_ALERT, vis_vp, RectI16 { x: 260i16, y: 10i16, w: 400i16, h: 32i16 }, 14u64, "Token created", "", "")
+    }
+
+    let form = s.add_node(main, ROLE_FORM, vis_vp, RectI16 { x: 260i16, y: 340i16, w: 500i16, h: 160i16 }, 15u64, "New token", "", "")
+    let _ = s.add_node(form, ROLE_INPUT, int_vp, RectI16 { x: 260i16, y: 360i16, w: 240i16, h: 36i16 }, 16u64, "Name", if with_staging_row { "" } else { "staging" }, "")
+    let _ = s.add_node(form, ROLE_BUTTON, int_vp | FLAG_DISABLED, RectI16 { x: 260i16, y: 410i16, w: 120i16, h: 36i16 }, 17u64, "Create", "", "")
+
+    if modal_blocking {
+        let dlg = s.add_node(root, ROLE_DIALOG, vis_vp, RectI16 { x: 300i16, y: 200i16, w: 500i16, h: 300i16 }, 99u64, "Cookie preferences", "", "")
+        s.set_occluded_by(btn_ci, dlg)
+    }
+
+    s.finalize()
+    s
+}
+
+test "merkle diff skips unchanged subtrees and emits compact delta" {
+    let s1 = build_sample_settings_page(1u32, false, false)
+    let s2 = build_sample_settings_page(2u32, true, false)
+
+    let diff = diff_snapshots(s1, s2)
+    // Nav subtree + untouched rows + unchanged buttons must be skipped in O(1) via Merkle hash.
+    assert diff.skipped_subtrees >= 3
+    assert !diff.entries.is_empty()
+
+    let telemetry: Vec<TelemetryEvent> = [
+        TelemetryEvent { kind: "net.fail", message: "GET /api/avatar -> 401" }
+    ]
+    let rendered = format_delta("do (3/3)", 142, diff, telemetry, 20)
+    assert rendered.contains("ok do (3/3) (142ms) -> gen:2")
+    assert rendered.contains("+ alert")
+    assert rendered.contains("Token created")
+    assert rendered.contains("+ row \"staging\"")
+    assert rendered.contains("! net.fail: GET /api/avatar -> 401")
+}
+
+test "guarded ref catches shifted list rows, occlusion, and disabled buttons" {
+    let s1 = build_sample_settings_page(1u32, false, false)
+    let rev_ref = resolve_ref(s1, "@b2")
+    let .Some(guard) = rev_ref else { assert false; return }
+    assert guard.row_key == "ci-runner"
+
+    // 1. Valid on unchanged live snapshot.
+    let chk_ok = verify_ref(guard, s1, false)
+    assert match chk_ok { .Valid { cx, cy, .. } => cx == 1000i32 && cy == 144i32, _ => false }
+
+    // 2. Occluded when modal covers the button; --force overrides.
+    let s_modal = build_sample_settings_page(2u32, false, true)
+    let chk_occ = verify_ref(guard, s_modal, false)
+    assert match chk_occ { .Occluded { blocker_name, .. } => blocker_name == "Cookie preferences", _ => false }
+    let err_line = format_ref_error(chk_occ)
+    assert err_line.contains("err occluded @b2")
+    assert match verify_ref(guard, s_modal, true) { .Valid { .. } => true, _ => false }
+
+    // 3. Stale shifted: same backend_id (11) is reused by a different row ("prod-admin").
+    let s_shift = Snapshot.new(3u32, "tab:2", "Mixtape", "https://hub.local/settings", 1280u16, 800u16, 0u32, 0u32)
+    let r = s_shift.add_node(NONE_IDX, ROLE_ROOT, FLAG_VISIBLE | FLAG_IN_VIEWPORT, RectI16.empty(), 1u64, "", "", "")
+    let _ = s_shift.add_node(r, ROLE_BUTTON, FLAG_VISIBLE | FLAG_IN_VIEWPORT | FLAG_INTERACTIVE, RectI16 { x: 10i16, y: 10i16, w: 80i16, h: 32i16 }, 11u64, "Revoke", "", "prod-admin")
+    s_shift.finalize()
+    let chk_shift = verify_ref(guard, s_shift, false)
+    assert match chk_shift { .StaleShifted { actual_row, .. } => actual_row == "prod-admin", _ => false }
+
+    // 4. Disabled button check.
+    let .Some(create_guard) = resolve_ref(s1, "@b3") else { assert false; return }
+    assert match verify_ref(create_guard, s1, false) { .Disabled { name, .. } => name == "Create", _ => false }
+}
+
+test "priority-tiered budget renderer folds long lists and collapses nav" {
+    let s = Snapshot.new(2u32, "tab:1", "Jobs", "https://ci.local/jobs", 1280u16, 800u16, 0u32, 4000u32)
+    let vis_vp = FLAG_VISIBLE | FLAG_IN_VIEWPORT
+    let int_vp = FLAG_VISIBLE | FLAG_IN_VIEWPORT | FLAG_INTERACTIVE
+    let root = s.add_node(NONE_IDX, ROLE_ROOT, vis_vp, RectI16.empty(), 1u64, "", "", "")
+    let nav = s.add_node(root, ROLE_NAV, vis_vp, RectI16.empty(), 2u64, "Top", "", "")
+    let _ = s.add_node(nav, ROLE_LINK, int_vp, RectI16.empty(), 3u64, "Home", "", "")
+    let _ = s.add_node(nav, ROLE_LINK, int_vp, RectI16.empty(), 4u64, "Docs", "", "")
+    let list = s.add_node(root, ROLE_LIST, vis_vp, RectI16.empty(), 5u64, "Runs", "", "")
+    for i in 0u64..15u64 {
+        let _ = s.add_node(list, ROLE_ROW, vis_vp, RectI16.empty(), 100u64 + i, "job-${i}", "", "job-${i}")
+    }
+    let _ = s.add_node(root, ROLE_ALERT, vis_vp, RectI16.empty(), 500u64, "Build failed", "", "")
+    s.finalize()
+
+    let opts = FormatOptions {
+        budget_tokens: 400,
+        max_list_rows: 3,
+        collapse_nav: true,
+        focus_node: NONE_IDX,
+    }
+    let text = format_snapshot(s, opts)
+    assert text.contains("alert @m1 \"Build failed\"")
+    assert text.contains("[2 controls, snap @n1]")
+    assert text.contains("... +12 more (snap @l1 --range 3..23)")
+}
+
+test "batch DSL parses actions, quotes, flags, and rejects malformed input" {
+    assert match parse_step("click @b3 --force")? {
+        .Click { target, force } => target == "@b3" && force,
+        _ => false,
+    }
+    assert match parse_step("fill @i1 \"hello \\\"world\\\"\"")? {
+        .Fill { target, value } => target == "@i1" && value == "hello \"world\"",
+        _ => false,
+    }
+    assert match parse_step("wait \"Token created\" --timeout 2500")? {
+        .WaitText { text, timeout_ms } => text == "Token created" && timeout_ms == 2500,
+        _ => false,
+    }
+    assert match parse_step("if @b9 click")? {
+        .IfPresentClick { target } => target == "@b9",
+        _ => false,
+    }
+    let bad = try parse_step("fill @i1 \"unterminated")
+    assert bad.is_err()
+}
+
+test "settle state machine handles reaction, quiet settle, dialog, and property-tested termination" (seed: u64, mut rng: std.Tape) {
+    let cfg = SettleConfig.defaults()
+    let st = SettleState.start(0u64, cfg)
+    // No reaction within 50ms -> fast NoReaction exit.
+    assert st.step(.Tick { now_ns: 60_000_000u64 }) == .NoReaction
+
+    // Reaction + fetch + quiet settle -> Settled.
+    let st2 = SettleState.start(0u64, cfg)
+    assert st2.step(.FetchStart { now_ns: 10_000_000u64 }) == .Waiting
+    assert st2.step(.FetchEnd { now_ns: 40_000_000u64 }) == .Waiting
+    assert st2.step(.Tick { now_ns: 80_000_000u64 }) == .Waiting
+    assert st2.step(.Tick { now_ns: 105_000_000u64 }) == .Settled
+
+    // Property test: random interleaving of events with monotonic time MUST terminate by timeout.
+    let st3 = SettleState.start(0u64, cfg)
+    let now: u64 = 0
+    let done = false
+    for _ in 0..80 {
+        now += (rng.pick(80) + 1) * 1_000_000u64
+        let kind = rng.pick(6)
+        let ev = match kind {
+            0 => SettleEvent.Tick { now_ns: now },
+            1 => SettleEvent.DomMutation { now_ns: now },
+            2 => SettleEvent.FetchStart { now_ns: now },
+            3 => SettleEvent.FetchEnd { now_ns: now },
+            4 => SettleEvent.NavStart { now_ns: now },
+            _ => SettleEvent.NavEnd { now_ns: now },
+        }
+        let v = st3.step(ev)
+        if v != .Waiting {
+            done = true
+            break
+        }
+    }
+    if !done {
+        assert st3.step(.Tick { now_ns: cfg.timeout_ns + 1u64 }) == .TimedOut
+    }
+}
+
+test "ipc frame codec round-trips header and payload" {
+    let payload = std.bytes.of_str("tab:2")
+    let frame = encode_ipc_frame(OP_SNAP, 3u8, payload.view_of())
+    let (op, flags, len) = decode_ipc_header(frame.view_of())?
+    assert op == OP_SNAP
+    assert flags == 3u8
+    assert len == 5u32
+
+    let bad_hdr = std.bytes.of_str("NOPE1234")
+    assert (try decode_ipc_header(bad_hdr.view_of())).is_err()
+}

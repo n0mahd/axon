@@ -1,0 +1,71 @@
+namespace axon.cdp
+
+test "websocket client frame encode and decode round-trips small and extended payloads" {
+    let mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let msg = "{\"id\":1,\"method\":\"Runtime.evaluate\"}"
+    let encoded = encode_ws_client_frame(WS_OP_TEXT, std.bytes.of_str(msg).view_of(), mask)
+    let .Some(decoded) = try_decode_ws_frame(encoded.view_of())? else {
+        assert false
+        return
+    }
+    assert decoded.fin
+    assert decoded.opcode == WS_OP_TEXT
+    assert decoded.consumed == encoded.len()
+    let got = std.text.from_utf8(decoded.payload)?
+    assert got == msg
+
+    // 16-bit extended length payload (>125 bytes)
+    let big = std.bytes.Bytes.new()
+    for _ in 0..200 { big.push_byte('A') }
+    let enc_big = encode_ws_client_frame(WS_OP_TEXT, big.view_of(), mask)
+    let .Some(dec_big) = try_decode_ws_frame(enc_big.view_of())? else {
+        assert false
+        return
+    }
+    assert dec_big.payload.len() == 200
+}
+
+test "parse /json/list filters to page targets and extracts ws paths" {
+    let body = r#"[
+      {"type":"service_worker","title":"sw","url":"https://a.com/sw.js","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/sw/1"},
+      {"type":"page","title":"Mixtape Hub","url":"https://hub.local/","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/AAA"}
+    ]"#
+    let targets = parse_json_list_targets(body)?
+    assert targets.len() == 1
+    assert targets[0].info.id == "tab:1"
+    assert targets[0].info.title == "Mixtape Hub"
+    assert ws_path_from_url(targets[0].ws_url) == "/devtools/page/AAA"
+}
+
+test "1-RTT flat wire snapshot decodes directly into SoA Snapshot and Merkle-diffs cleanly" {
+    let wire1 = r#"{"t":"Demo","u":"https://demo.local","vw":1280,"vh":800,"sy":0,"sm":500,"n":[
+      [-1,0,129,0,0,1280,800,1,"","",""],
+      [0,8,131,10,20,100,32,11,"Save","",""]
+    ]}"#
+    let wire2 = r#"{"t":"Demo","u":"https://demo.local","vw":1280,"vh":800,"sy":0,"sm":500,"n":[
+      [-1,0,129,0,0,1280,800,1,"","",""],
+      [0,8,131,10,20,100,32,11,"Save","",""],
+      [0,14,129,10,60,200,30,12,"Saved!","",""]
+    ]}"#
+    let s1 = decode_flat_wire_snapshot("tab:1", 1u32, wire1)?
+    let s2 = decode_flat_wire_snapshot("tab:1", 2u32, wire2)?
+    assert s1.node_count() == 2
+    assert s2.node_count() == 3
+
+    let diff = axon.core.diff_snapshots(s1, s2)
+    assert diff.skipped_subtrees == 1
+    let rendered = axon.core.format_delta("click @b1", 12, diff, [], 10)
+    assert rendered.contains("+ alert @m1 \"Saved!\"")
+}
+
+test "passive CDP telemetry extracts exceptions, network failures, and dialogs" {
+    let net_ev = r#"{"method":"Network.loadingFailed","params":{"errorText":"net::ERR_CONNECTION_REFUSED"}}"#
+    let .Some(t1) = extract_cdp_telemetry(net_ev) else { assert false; return }
+    assert t1.kind == "net.fail"
+    assert t1.message == "net::ERR_CONNECTION_REFUSED"
+
+    let dlg_ev = r#"{"method":"Page.javascriptDialogOpening","params":{"message":"Delete project?"}}"#
+    let .Some(t2) = extract_cdp_telemetry(dlg_ev) else { assert false; return }
+    assert t2.kind == "dialog"
+    assert t2.message == "Delete project?"
+}

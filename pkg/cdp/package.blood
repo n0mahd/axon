@@ -1,0 +1,7 @@
+Package {
+    name: "axon.cdp"
+    caps: [.Net, .Process, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "axon.core", source: .Path { path: "../core" }, caps: [] }
+    ]
+}

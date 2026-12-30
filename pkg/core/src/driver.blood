@@ -1,0 +1,78 @@
+namespace axon.core
+
+/// Binary IPC frame codec for `<1 ms` CLI <-> axond Unix socket communication.
+/// Layout: [magic: u16 LE = 0x5841 ("AX")] [op: u8] [flags: u8] [len: u32 LE] [payload: len bytes]
+pub const IPC_MAGIC: u16 = 0x5841u16
+
+pub const OP_TARGETS: u8 = 1
+pub const OP_SNAP: u8 = 2
+pub const OP_DO: u8 = 3
+pub const OP_SHOT: u8 = 4
+pub const OP_WATCH: u8 = 5
+pub const OP_EVAL: u8 = 6
+pub const OP_PING: u8 = 7
+pub const OP_SHUTDOWN: u8 = 8
+
+pub const OP_RESP_OK: u8 = 128
+pub const OP_RESP_ERR: u8 = 129
+
+@derive(Show)
+pub struct IpcFrameError {
+    pub reason: str
+}
+
+pub struct IpcFrame {
+    pub op: u8
+    pub flags: u8
+    pub payload: Vec<u8>
+}
+
+pub fn encode_ipc_frame(op: u8, flags: u8, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(8 + payload.len())
+    out.push_u16_le(IPC_MAGIC)
+    out.push_byte(op)
+    out.push_byte(flags)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    out
+}
+
+pub fn decode_ipc_header(hdr: [u8]) -> (u8, u8, u32) fails { IpcFrameError } {
+    if hdr.len() < 8 {
+        fail IpcFrameError { reason: "short header" }
+    }
+    let magic = hdr[0].to_u16() | (hdr[1].to_u16() << 8u16)
+    if magic != IPC_MAGIC {
+        fail IpcFrameError { reason: "bad magic" }
+    }
+    let op = hdr[2]
+    let flags = hdr[3]
+    let len = hdr[4].to_u32()
+        | (hdr[5].to_u32() << 8u32)
+        | (hdr[6].to_u32() << 16u32)
+        | (hdr[7].to_u32() << 24u32)
+    (op, flags, len)
+}
+
+/// Target descriptor returned by `axon targets` (works uniformly for browser tabs and native windows).
+pub struct TargetInfo {
+    pub id: str
+    pub kind: str       // "tab" or "win"
+    pub title: str
+    pub url: str
+}
+
+@derive(Show)
+pub struct DriverError {
+    pub code: str
+    pub detail: str
+}
+
+/// Unified Driver service effect: implemented by pkg/cdp (Phase 1),
+/// pkg/native (Phase 2: macOS AX / Linux AT-SPI2), and FakeDriver (deterministic tests).
+pub service Driver {
+    fn list_targets() -> Vec<TargetInfo> fails { DriverError }
+    fn capture_snapshot(target_id: str, next_gen: u32) -> Snapshot fails { DriverError }
+    fn run_step(target_id: str, step: Step, snap: Snapshot) -> () fails { DriverError }
+    fn drain_telemetry(target_id: str) -> Vec<TelemetryEvent> fails { DriverError }
+}

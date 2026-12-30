@@ -1,0 +1,158 @@
+namespace axon.cli
+
+/// Ultra-thin native Blood CLI (`axon`).
+/// Depends ONLY on `axon.core` (zero browser/CDP/image deps) for <1 ms cold startup.
+/// Speaks length-prefixed binary IPC over a `0600` Unix domain socket to `axond`.
+fn default_sock_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("AXON_SOCK") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) {
+        if !dir.is_empty() { return "${dir}/axond.sock" }
+    }
+    "/tmp/axond.sock"
+}
+
+fn read_exact(fd: std.os.Fd, count: u64) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let buf = std.bytes.Bytes.with_capacity(count)
+    while buf.len() < count {
+        let got = std.sys.Net.recv_upto(fd, mut buf, count - buf.len())?
+        if got == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn write_stdout_or_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+        e => std.sys.Stdio.eprintln("axon: stdout write error: ${e}")
+    }
+}
+
+priv fn call_daemon(sock_path: str, op: u8, payload: str) -> u8
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio }
+{
+    let fd = std.sys.Unix.connect(sock_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("axon: could not connect to axond at ${sock_path}: ${e}")
+            std.sys.Stdio.eprintln("hint: start the daemon with `axond` (or set AXON_SOCK)")
+            return 2u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let frame = axon.core.encode_ipc_frame(op, 0u8, std.bytes.of_str(payload).view_of())
+    std.sys.Net.send(fd, frame.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("axon: send failed: ${e}")
+            return 2u8
+        }
+    }
+
+    let hdr = read_exact(fd, 8) catch {
+        e => {
+            std.sys.Stdio.eprintln("axon: recv header failed: ${e}")
+            return 2u8
+        }
+    }
+    let (resp_op, _, len) = axon.core.decode_ipc_header(hdr.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("axon: invalid daemon reply: ${e}")
+            return 2u8
+        }
+    }
+    let body = if len > 0u32 {
+        read_exact(fd, len.to_u64()) ?? []
+    } else {
+        []
+    }
+    let text = std.text.from_utf8(body) ?? ""
+    if resp_op == axon.core.OP_RESP_OK {
+        write_stdout_or_err(text)
+        return 0u8
+    }
+    std.sys.Stdio.eprintln(text.trim())
+    1u8
+}
+
+priv fn usage() -> str {
+    "axon 0.1.0 — agent-native browser & GUI CLI\n\nCommands:\n  axon ping\n  axon targets\n  axon snap <target> [--budget 800] [--collapse-nav]\n  axon do <target> <step1> [step2 ...]\n  axon shutdown\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            write_stdout_or_err(usage())
+            return 0u8
+        }
+
+        let sock_path = default_sock_path()
+        let idx: u64 = 0
+        if args[0] == "--sock" && args.len() >= 2 {
+            sock_path = args[1].clone()
+            idx = 2
+        }
+        if idx >= args.len() {
+            write_stdout_or_err(usage())
+            return 0u8
+        }
+
+        let cmd = args[idx]
+        match cmd {
+            "-h" | "--help" | "help" => {
+                write_stdout_or_err(usage())
+                0u8
+            }
+            "--version" | "version" => {
+                write_stdout_or_err("axon 0.1.0\n")
+                0u8
+            }
+            "ping" => call_daemon(sock_path, axon.core.OP_PING, ""),
+            "shutdown" => call_daemon(sock_path, axon.core.OP_SHUTDOWN, ""),
+            "targets" => call_daemon(sock_path, axon.core.OP_TARGETS, ""),
+            "snap" => {
+                if idx + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("usage: axon snap <target> [--budget N] [--collapse-nav]")
+                    return 2u8
+                }
+                let target = args[idx + 1]
+                let budget = "800"
+                let collapse = "0"
+                let j = idx + 2
+                while j < args.len() {
+                    if args[j] == "--budget" && j + 1 < args.len() {
+                        budget = args[j + 1].clone()
+                        j += 2
+                    } else if args[j] == "--collapse-nav" {
+                        collapse = "1"
+                        j += 1
+                    } else {
+                        j += 1
+                    }
+                }
+                call_daemon(sock_path, axon.core.OP_SNAP, "${target}\n${budget}\n${collapse}")
+            }
+            "do" => {
+                if idx + 2 >= args.len() {
+                    std.sys.Stdio.eprintln("usage: axon do <target> <step1> [step2 ...]")
+                    return 2u8
+                }
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(args[idx + 1])
+                for j in (idx + 2)..args.len() {
+                    buf.push_byte('\n')
+                    buf.push_str(args[j])
+                }
+                call_daemon(sock_path, axon.core.OP_DO, buf.to_str() ?? "")
+            }
+            _ => {
+                std.sys.Stdio.eprintln("axon: unknown command '${cmd}'")
+                std.sys.Stdio.eprintln(usage())
+                2u8
+            }
+        }
+    }
+}

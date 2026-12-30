@@ -1,0 +1,317 @@
+namespace axon.daemon
+
+/// In-memory daemon state: warm per-target Snapshot generations for O(1) Merkle diffs
+/// and triple-guarded @ref verification across CLI calls.
+pub struct DaemonState {
+    pub cdp_port: u16
+    pub last_snaps: Map<str, axon.core.Snapshot>
+    pub next_gen: u32
+    pub running: bool
+}
+
+pub fn DaemonState.new(cdp_port: u16) -> DaemonState {
+    DaemonState {
+        cdp_port,
+        last_snaps: Map.new<str, axon.core.Snapshot>(),
+        next_gen: 1u32,
+        running: true,
+    }
+}
+
+pub fn default_sock_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("AXON_SOCK") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) {
+        if !dir.is_empty() { return "${dir}/axond.sock" }
+    }
+    "/tmp/axond.sock"
+}
+
+fn read_exact_bytes(fd: std.os.Fd, count: u64) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let buf = std.bytes.Bytes.with_capacity(count)
+    while buf.len() < count {
+        let want = count - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, want)?
+        if got == 0 {
+            break
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+fn send_ipc_resp(fd: std.os.Fd, op: u8, text: str)
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let frame = axon.core.encode_ipc_frame(op, 0u8, std.bytes.of_str(text).view_of())
+    std.sys.Net.send(fd, frame.view_of())?
+}
+
+fn pick_target(targets: Vec<axon.cdp.DiscoveredTarget>, want_id: str) -> Option<axon.cdp.DiscoveredTarget> {
+    let clean = if want_id.starts_with("@") { want_id[1..want_id.len()].clone() } else { want_id.clone() }
+    for i in 0..targets.len() {
+        if targets[i].info.id == clean {
+            return .Some(axon.cdp.DiscoveredTarget {
+                info: axon.core.TargetInfo {
+                    id: targets[i].info.id.clone(),
+                    kind: targets[i].info.kind.clone(),
+                    title: targets[i].info.title.clone(),
+                    url: targets[i].info.url.clone(),
+                },
+                ws_url: targets[i].ws_url.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// Pure control-plane handler for opcodes that need zero host I/O.
+pub fn handle_control_request(mut st: DaemonState, op: u8) -> Option<(u8, str)> {
+    if op == axon.core.OP_PING {
+        return .Some((axon.core.OP_RESP_OK, "pong axond/0.1.0 cdp=127.0.0.1:${st.cdp_port}\n"))
+    }
+    if op == axon.core.OP_SHUTDOWN {
+        st.running = false
+        return .Some((axon.core.OP_RESP_OK, "ok shutdown\n"))
+    }
+    .None
+}
+
+/// Dispatch one binary IPC request frame and return `(resp_op, body_text)`.
+pub fn handle_request(mut st: DaemonState, op: u8, payload: str) -> (u8, str)
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock }
+{
+    if handle_control_request(mut st, op) is .Some(res) {
+        return res
+    }
+    if op == axon.core.OP_TARGETS {
+        let targets = axon.cdp.discover_local_targets(st.cdp_port) catch {
+            e => return (axon.core.OP_RESP_ERR, "err ${e.code}: ${e.detail}\n")
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        if targets.is_empty() {
+            out.push_str("(no open page targets on 127.0.0.1:${st.cdp_port})\n")
+        } else {
+            for i in 0..targets.len() {
+                let t = targets[i].info
+                out.push_str("@${t.id} \"${t.title}\" ${t.url}\n")
+            }
+        }
+        return (axon.core.OP_RESP_OK, out.to_str() ?? "")
+    }
+    if op == axon.core.OP_SNAP {
+        // Payload format: "<target_id>\n<budget_tokens>\n<collapse_nav 0|1>"
+        let lines = payload.split("\n")
+        let target_id = if lines.len() >= 1 { lines[0].trim() } else { "tab:1" }
+        let budget = if lines.len() >= 2 { std.num.parse_u64(lines[1].trim()) ?? 800 } else { 800 }
+        let collapse = lines.len() >= 3 && lines[2].trim() == "1"
+
+        let targets = axon.cdp.discover_local_targets(st.cdp_port) catch {
+            e => return (axon.core.OP_RESP_ERR, "err ${e.code}: ${e.detail}\n")
+        }
+        let .Some(found) = pick_target(targets, target_id) else {
+            return (axon.core.OP_RESP_ERR, "err target_not_found: ${target_id}\n")
+        }
+        let ws_path = axon.cdp.ws_path_from_url(found.ws_url)
+        let sess = axon.cdp.connect_cdp_ws(st.cdp_port, ws_path) catch {
+            e => return (axon.core.OP_RESP_ERR, "err ${e.code}: ${e.detail}\n")
+        }
+        defer std.sys.Net.close_quiet(move sess.fd)
+
+        let gen = st.next_gen
+        st.next_gen += 1u32
+        let snap = sess.capture_snapshot(found.info.id, gen) catch {
+            e => return (axon.core.OP_RESP_ERR, "err ${e.code}: ${e.detail}\n")
+        }
+        let opts = axon.core.FormatOptions {
+            budget_tokens: budget,
+            max_list_rows: 10,
+            collapse_nav: collapse,
+            focus_node: axon.core.NONE_IDX,
+        }
+        let text = axon.core.format_snapshot(snap, opts)
+        let key = found.info.id.clone()
+        st.last_snaps.insert(move key, move snap)
+        return (axon.core.OP_RESP_OK, text)
+    }
+    if op == axon.core.OP_DO {
+        // Payload format: line 0 = target_id, lines 1.. = batch steps
+        let lines = payload.split("\n")
+        if lines.len() < 2 {
+            return (axon.core.OP_RESP_ERR, "err usage: do <target> <step1> [step2 ...]\n")
+        }
+        let target_id = lines[0].trim()
+        let steps: Vec<axon.core.Step> = []
+        for i in 1..lines.len() {
+            let ln = lines[i].trim()
+            if ln.is_empty() { continue }
+            let step = axon.core.parse_step(ln) catch {
+                e => return (axon.core.OP_RESP_ERR, "err parse step ${i}: ${e.reason}\n")
+            }
+            steps.push(move step)
+        }
+        if steps.is_empty() {
+            return (axon.core.OP_RESP_ERR, "err no steps provided\n")
+        }
+
+        let t0 = std.sys.Clock.now()
+        let targets = axon.cdp.discover_local_targets(st.cdp_port) catch {
+            e => return (axon.core.OP_RESP_ERR, "err ${e.code}: ${e.detail}\n")
+        }
+        let .Some(found) = pick_target(targets, target_id) else {
+            return (axon.core.OP_RESP_ERR, "err target_not_found: ${target_id}\n")
+        }
+        let ws_path = axon.cdp.ws_path_from_url(found.ws_url)
+        let sess = axon.cdp.connect_cdp_ws(st.cdp_port, ws_path) catch {
+            e => return (axon.core.OP_RESP_ERR, "err ${e.code}: ${e.detail}\n")
+        }
+        defer std.sys.Net.close_quiet(move sess.fd)
+
+        let tid = found.info.id.clone()
+        // Use cached Snapshot if present so @refs from previous `snap` verify cleanly; else capture now.
+        let prev_snap = match st.last_snaps.remove(tid) {
+            .Some(prev) => prev,
+            .None => {
+                let g = st.next_gen
+                st.next_gen += 1u32
+                sess.capture_snapshot(tid, g) catch {
+                    e => return (axon.core.OP_RESP_ERR, "err ${e.code}: ${e.detail}\n")
+                }
+            }
+        }
+
+        let total_steps = steps.len()
+        for i in 0..total_steps {
+            sess.exec_step(steps[i], prev_snap) catch {
+                e => {
+                    let k = tid.clone()
+                    st.last_snaps.insert(move k, move prev_snap)
+                    return (axon.core.OP_RESP_ERR, "err step ${i + 1}/${total_steps} (${e.code}): ${e.detail}\n")
+                }
+            }
+        }
+
+        // Capture post-batch generation and Merkle-diff against prev_snap.
+        let gen2 = st.next_gen
+        st.next_gen += 1u32
+        let next_snap = sess.capture_snapshot(tid, gen2) catch {
+            e => {
+                let k = tid.clone()
+                st.last_snaps.insert(move k, move prev_snap)
+                return (axon.core.OP_RESP_ERR, "err ${e.code}: ${e.detail}\n")
+            }
+        }
+
+        let diff = axon.core.diff_snapshots(prev_snap, next_snap)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        let rendered = axon.core.format_delta(
+            "do (${total_steps}/${total_steps})",
+            elapsed_ms,
+            diff,
+            sess.telemetry,
+            25,
+        )
+        let k2 = tid.clone()
+        st.last_snaps.insert(move k2, move next_snap)
+        return (axon.core.OP_RESP_OK, rendered)
+    }
+
+    (axon.core.OP_RESP_ERR, "err unsupported opcode ${op}\n")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let sock_path = default_sock_path()
+        let cdp_port: u16 = 9222u16
+        if std.sys.Env.var("AXON_CDP_PORT") is .Some(p_str) {
+            cdp_port = (std.num.parse_u64(p_str) ?? 9222).to_u16()
+        }
+
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--sock" && i + 1 < args.len() {
+                sock_path = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--cdp-port" && i + 1 < args.len() {
+                cdp_port = (std.num.parse_u64(args[i + 1]) ?? 9222).to_u16()
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+
+        // Remove stale socket file if present, then bind atomically with 0o600 permissions.
+        if std.sys.Fs.exists(sock_path) ?? false {
+            std.sys.Fs.remove(sock_path) catch {
+                e => std.sys.Stdio.eprintln("axond: warning removing stale socket ${sock_path}: ${e}")
+            }
+        }
+        let listener = std.sys.Unix.listen_with_mode(sock_path, 64i32, 0o600u32) catch {
+            e => {
+                std.sys.Stdio.eprintln("axond: failed to bind ${sock_path}: ${e}")
+                return 1u8
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+
+        std.sys.Stdio.eprintln("axond: listening on ${sock_path} (cdp=127.0.0.1:${cdp_port})")
+        let st = DaemonState.new(cdp_port)
+
+        while st.running {
+            let conn = std.sys.Unix.accept(listener) catch {
+                e => {
+                    std.sys.Stdio.eprintln("axond: accept error: ${e}")
+                    continue
+                }
+            }
+            let hdr = read_exact_bytes(conn, 8) catch {
+                e => {
+                    std.sys.Stdio.eprintln("axond: read header error: ${e}")
+                    std.sys.Net.close_quiet(move conn)
+                    continue
+                }
+            }
+            let decoded = try axon.core.decode_ipc_header(hdr.view_of())
+            if decoded is .Ok((op, _, len)) {
+                let body_bytes = if len > 0u32 {
+                    read_exact_bytes(conn, len.to_u64()) ?? []
+                } else {
+                    []
+                }
+                let body_str = std.text.from_utf8(body_bytes) ?? ""
+                let (resp_op, resp_text) = handle_request(mut st, op, body_str)
+                send_ipc_resp(conn, resp_op, resp_text) catch {
+                    e => std.sys.Stdio.eprintln("axond: send response error: ${e}")
+                }
+            } else {
+                send_ipc_resp(conn, axon.core.OP_RESP_ERR, "err bad ipc header\n") catch {
+                    e => std.sys.Stdio.eprintln("axond: send error reply failed: ${e}")
+                }
+            }
+            std.sys.Net.close_quiet(move conn)
+        }
+
+        std.sys.Fs.remove(sock_path) catch {
+            e => std.sys.Stdio.eprintln("axond: warning cleaning up ${sock_path}: ${e}")
+        }
+        0u8
+    }
+}
+
+test "daemon control plane answers ping and clean shutdown deterministically" {
+    let st = DaemonState.new(9222u16)
+    let .Some((op1, msg1)) = handle_control_request(mut st, axon.core.OP_PING) else { assert false; return }
+    assert op1 == axon.core.OP_RESP_OK
+    assert msg1.contains("pong axond/0.1.0")
+    assert st.running
+
+    let .Some((op2, msg2)) = handle_control_request(mut st, axon.core.OP_SHUTDOWN) else { assert false; return }
+    assert op2 == axon.core.OP_RESP_OK
+    assert msg2.contains("ok shutdown")
+    assert !st.running
+}

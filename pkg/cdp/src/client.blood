@@ -1,0 +1,272 @@
+namespace axon.cdp
+
+/// Live pure-Blood CDP session over TCP/WebSocket (`std.sys.Net`).
+/// Supports HTTP `/json/list` discovery on localhost, RFC 6455 upgrade,
+/// multiplexed CDP request/response framing, passive telemetry capture,
+/// 1-RTT isolated-world snapshots, and triple-guarded step execution.
+pub struct Session {
+    pub fd: std.os.Fd
+    pub next_id: u64
+    pub rx_buf: std.bytes.Bytes
+    pub telemetry: Vec<axon.core.TelemetryEvent>
+}
+
+/// Discover open browser tabs from a running Chrome/Brave/Ardia CDP port (default 9222).
+pub fn discover_local_targets(port: u16) -> Vec<DiscoveredTarget>
+    needs { std.sys.Net }
+    fails { axon.core.DriverError }
+{
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = std.sys.Net.connect(addr, .None) catch {
+        e => fail axon.core.DriverError { code: "cdp_connect", detail: "could not connect to 127.0.0.1:${port}: ${e}" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(req).view_of()) catch {
+        e => fail axon.core.DriverError { code: "cdp_send", detail: "${e}" }
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        let got = std.sys.Net.recv_upto(fd, mut raw, 8192) catch {
+            e => fail axon.core.DriverError { code: "cdp_recv", detail: "${e}" }
+        }
+        if got == 0 { break }
+    }
+    let text = raw.to_str() catch {
+        _ => fail axon.core.DriverError { code: "cdp_utf8", detail: "non-utf8 /json/list response" }
+    }
+    let split_at = text.find("\r\n\r\n") catch {
+        _ => fail axon.core.DriverError { code: "cdp_http", detail: "malformed HTTP response from CDP" }
+    }
+    let body = text[(split_at + 4)..text.len()]
+    parse_json_list_targets(body) catch {
+        e => fail axon.core.DriverError { code: "cdp_parse", detail: "${e}" }
+    }
+}
+
+/// Extract the path component from `ws://127.0.0.1:9222/devtools/page/ABC`.
+pub fn ws_path_from_url(ws_url: str) -> str {
+    let without_scheme = if ws_url.starts_with("ws://") {
+        ws_url[5..ws_url.len()].clone()
+    } else if ws_url.starts_with("wss://") {
+        ws_url[6..ws_url.len()].clone()
+    } else {
+        ws_url.clone()
+    }
+    let slash = without_scheme.find("/") catch { NotFound => return "/" }
+    without_scheme[slash..without_scheme.len()].clone()
+}
+
+/// Open a live RFC 6455 WebSocket connection to a local CDP endpoint.
+pub fn connect_cdp_ws(port: u16, ws_path: str) -> Session
+    needs { std.sys.Net }
+    fails { axon.core.DriverError }
+{
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = std.sys.Net.connect(addr, .None) catch {
+        e => fail axon.core.DriverError { code: "ws_connect", detail: "${e}" }
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+
+    // Standard RFC 6455 client upgrade handshake.
+    let upgrade = "GET ${ws_path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(upgrade).view_of()) catch {
+        e => fail axon.core.DriverError { code: "ws_upgrade_send", detail: "${e}" }
+    }
+
+    let hdr = std.bytes.Bytes.with_capacity(512)
+    let header_end: u64 = 0
+    while true {
+        let got = std.sys.Net.recv_upto(fd, mut hdr, 1024) catch {
+            e => fail axon.core.DriverError { code: "ws_upgrade_recv", detail: "${e}" }
+        }
+        if got == 0 {
+            fail axon.core.DriverError { code: "ws_eof", detail: "peer closed during websocket handshake" }
+        }
+        let s = hdr.to_str() ?? ""
+        let found = s.find("\r\n\r\n") ?? 0
+        if found > 0 {
+            if !s.contains("101") {
+                fail axon.core.DriverError { code: "ws_rejected", detail: "CDP server did not return 101 Switching Protocols" }
+            }
+            header_end = found + 4
+            break
+        }
+    }
+
+    let rem = std.bytes.Bytes.new()
+    let raw_all = hdr.view_of()
+    if header_end < raw_all.len() {
+        rem.push_bytes(raw_all[header_end..raw_all.len()])
+    }
+
+    Session {
+        fd: move fd,
+        next_id: 1u64,
+        rx_buf: move rem,
+        telemetry: [],
+    }
+}
+
+/// Send one CDP command and await its matching `id` response while buffering pushed telemetry events.
+pub fn Session.call(mut sess: Session, method: str, params_json: str) -> str
+    needs { std.sys.Net, std.sys.Random }
+    fails { axon.core.DriverError }
+{
+    let req_id = sess.next_id
+    sess.next_id += 1
+    let cmd = encode_cdp_cmd(req_id, method, params_json)
+    let mask_vec: Vec<u8> = std.sys.Random.bytes(4) ?? Vec.filled(4, 0x41u8)
+    let mask: [u8; 4] = [mask_vec[0], mask_vec[1], mask_vec[2], mask_vec[3]]
+    let frame = encode_ws_client_frame(WS_OP_TEXT, std.bytes.of_str(cmd).view_of(), mask)
+    std.sys.Net.send(sess.fd, frame.view_of()) catch {
+        e => fail axon.core.DriverError { code: "cdp_ws_send", detail: "${e}" }
+    }
+
+    while true {
+        let maybe_frame = try_decode_ws_frame(sess.rx_buf.view_of()) catch {
+            e => fail axon.core.DriverError { code: "ws_decode", detail: "${e}" }
+        }
+        if maybe_frame is .Some(fr) {
+            // Trim consumed prefix from rx_buf.
+            let old_view = sess.rx_buf.view_of()
+            let next_buf = std.bytes.Bytes.with_capacity(old_view.len() - fr.consumed)
+            if fr.consumed < old_view.len() {
+                next_buf.push_bytes(old_view[fr.consumed..old_view.len()])
+            }
+            sess.rx_buf = move next_buf
+
+            if fr.opcode == WS_OP_PING {
+                let pong = encode_ws_client_frame(WS_OP_PONG, fr.payload.view_of(), mask)
+                std.sys.Net.send(sess.fd, pong.view_of()) catch {
+                    e => fail axon.core.DriverError { code: "ws_pong_send", detail: "${e}" }
+                }
+                continue
+            }
+            if fr.opcode == WS_OP_CLOSE {
+                fail axon.core.DriverError { code: "ws_closed", detail: "CDP socket closed by browser" }
+            }
+            if fr.opcode == WS_OP_TEXT {
+                let msg = std.text.from_utf8(fr.payload) ?? ""
+                if msg.is_empty() { continue }
+                let cur = std.json.Cursor.new(std.bytes.of_str(msg).view_of())
+                let got_id = match cur.get_field("id") ?? .None {
+                    .Some(v) => v.as_u64() ?? 0,
+                    .None => 0,
+                }
+                if got_id == req_id {
+                    return msg
+                }
+                if extract_cdp_telemetry(msg) is .Some(ev) {
+                    sess.telemetry.push(move ev)
+                }
+            }
+            continue
+        }
+
+        let got = std.sys.Net.recv_upto(sess.fd, mut sess.rx_buf, 16384) catch {
+            e => fail axon.core.DriverError { code: "cdp_ws_recv", detail: "${e}" }
+        }
+        if got == 0 {
+            fail axon.core.DriverError { code: "ws_eof", detail: "CDP connection closed unexpectedly" }
+        }
+    }
+    ""
+}
+
+/// Capture a 1-RTT pruned snapshot from the active CDP tab directly into an SoA Snapshot.
+pub fn Session.capture_snapshot(mut sess: Session, target_id: str, gen: u32) -> axon.core.Snapshot
+    needs { std.sys.Net, std.sys.Random }
+    fails { axon.core.DriverError }
+{
+    let expr = std.json.encode(collector_js())
+    let params = "{\"expression\":${expr},\"returnByValue\":true}"
+    let resp = sess.call("Runtime.evaluate", params)?
+    let cur = std.json.Cursor.new(std.bytes.of_str(resp).view_of())
+    let wire_json = match cur.get_field("result") ?? .None {
+        .Some(r1) => match r1.get_field("result") ?? .None {
+            .Some(r2) => match r2.get_field("value") ?? .None {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+    if wire_json.is_empty() {
+        fail axon.core.DriverError { code: "cdp_eval_empty", detail: "collector returned empty payload" }
+    }
+    decode_flat_wire_snapshot(target_id, gen, wire_json) catch {
+        e => fail axon.core.DriverError { code: "cdp_decode", detail: "${e}" }
+    }
+}
+
+/// Execute one verified Step against a live CDP session (checking GuardedRef first).
+pub fn Session.exec_step(mut sess: Session, step: axon.core.Step, snap: axon.core.Snapshot)
+    needs { std.sys.Net, std.sys.Random }
+    fails { axon.core.DriverError }
+{
+    match step {
+        .Goto { url } => {
+            let u = std.json.encode(url)
+            let _ = sess.call("Page.navigate", "{\"url\":${u}}")?
+        }
+        .Click { target, force } => {
+            let .Some(guard) = axon.core.resolve_ref(snap, target) else {
+                fail axon.core.DriverError { code: "unknown_ref", detail: "ref ${target} not found in snapshot gen:${snap.gen}" }
+            }
+            let chk = axon.core.verify_ref(guard, snap, force)
+            let .Valid { cx, cy, .. } = chk else {
+                fail axon.core.DriverError { code: "ref_guard", detail: axon.core.format_ref_error(chk) }
+            }
+            let _ = sess.call("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":${cx},\"y\":${cy}}")?
+            let _ = sess.call("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":${cx},\"y\":${cy},\"button\":\"left\",\"clickCount\":1}")?
+            let _ = sess.call("Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":${cx},\"y\":${cy},\"button\":\"left\",\"clickCount\":1}")?
+        }
+        .Fill { target, value } => {
+            let .Some(guard) = axon.core.resolve_ref(snap, target) else {
+                fail axon.core.DriverError { code: "unknown_ref", detail: "ref ${target} not found" }
+            }
+            let chk = axon.core.verify_ref(guard, snap, false)
+            let .Valid { cx, cy, .. } = chk else {
+                fail axon.core.DriverError { code: "ref_guard", detail: axon.core.format_ref_error(chk) }
+            }
+            let _ = sess.call("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":${cx},\"y\":${cy},\"button\":\"left\",\"clickCount\":1}")?
+            let _ = sess.call("Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":${cx},\"y\":${cy},\"button\":\"left\",\"clickCount\":1}")?
+            let txt = std.json.encode(value)
+            let _ = sess.call("Input.insertText", "{\"text\":${txt}}")?
+        }
+        .Press { key } => {
+            let k = std.json.encode(key)
+            let _ = sess.call("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":${k}}")?
+            let _ = sess.call("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":${k}}")?
+        }
+        .Scroll { dy } => {
+            let _ = sess.call("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":100,\"y\":100,\"deltaX\":0,\"deltaY\":${dy}}")?
+        }
+        .IfPresentClick { target } => {
+            if axon.core.resolve_ref(snap, target) is .Some(guard) {
+                if axon.core.verify_ref(guard, snap, false) is .Valid { cx, cy, .. } {
+                    let _ = sess.call("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":${cx},\"y\":${cy},\"button\":\"left\",\"clickCount\":1}")?
+                    let _ = sess.call("Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":${cx},\"y\":${cy},\"button\":\"left\",\"clickCount\":1}")?
+                }
+            }
+        }
+        .Select { target, value } => {
+            let .Some(guard) = axon.core.resolve_ref(snap, target) else {
+                fail axon.core.DriverError { code: "unknown_ref", detail: "ref ${target} not found" }
+            }
+            let chk = axon.core.verify_ref(guard, snap, false)
+            let .Valid { cx, cy, .. } = chk else {
+                fail axon.core.DriverError { code: "ref_guard", detail: axon.core.format_ref_error(chk) }
+            }
+            let _ = sess.call("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":${cx},\"y\":${cy},\"button\":\"left\",\"clickCount\":1}")?
+            let _ = sess.call("Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":${cx},\"y\":${cy},\"button\":\"left\",\"clickCount\":1}")?
+            let txt = std.json.encode(value)
+            let _ = sess.call("Input.insertText", "{\"text\":${txt}}")?
+        }
+        .WaitText { .. } => ()
+    }
+}

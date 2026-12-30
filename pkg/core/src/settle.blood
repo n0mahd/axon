@@ -1,0 +1,127 @@
+namespace axon.core
+
+/// Event-driven quiescence state machine.
+/// Pure Blood over monotonic timestamps (ns) so it can be exhaustively tested
+/// with zero real sleeps and provably never hangs.
+@derive(Copy, Eq)
+pub enum SettleVerdict {
+    Waiting
+    Settled
+    NoReaction
+    DialogOpened
+    PredicateMatched
+    TimedOut
+}
+
+@derive(Copy)
+pub struct SettleConfig {
+    pub reaction_window_ns: u64
+    pub quiet_window_ns: u64
+    pub timeout_ns: u64
+}
+
+pub fn SettleConfig.defaults() -> SettleConfig {
+    SettleConfig {
+        reaction_window_ns: 50_000_000u64,   // 50 ms
+        quiet_window_ns: 60_000_000u64,      // 60 ms
+        timeout_ns: 3_000_000_000u64,        // 3 s hard cap (never 30s!)
+    }
+}
+
+@derive(Copy)
+pub enum SettleEvent {
+    Tick { now_ns: u64 }
+    DomMutation { now_ns: u64 }
+    FetchStart { now_ns: u64 }
+    FetchEnd { now_ns: u64 }
+    NavStart { now_ns: u64 }
+    NavEnd { now_ns: u64 }
+    DialogOpen { now_ns: u64 }
+    PredicateHit { now_ns: u64 }
+}
+
+@derive(Copy)
+pub struct SettleState {
+    pub start_ns: u64
+    pub last_activity_ns: u64
+    pub saw_reaction: bool
+    pub pending_navs: u32
+    pub inflight_fetches: u32
+    pub open_dialogs: u32
+    pub config: SettleConfig
+}
+
+pub fn SettleState.start(now_ns: u64, config: SettleConfig) -> SettleState {
+    SettleState {
+        start_ns: now_ns,
+        last_activity_ns: now_ns,
+        saw_reaction: false,
+        pending_navs: 0u32,
+        inflight_fetches: 0u32,
+        open_dialogs: 0u32,
+        config,
+    }
+}
+
+pub fn SettleState.step(mut s: SettleState, ev: SettleEvent) -> SettleVerdict {
+    let now_ns = match ev {
+        .Tick { now_ns } => now_ns,
+        .DomMutation { now_ns } => {
+            s.saw_reaction = true
+            s.last_activity_ns = now_ns
+            now_ns
+        }
+        .FetchStart { now_ns } => {
+            s.saw_reaction = true
+            s.inflight_fetches = s.inflight_fetches + 1u32
+            s.last_activity_ns = now_ns
+            now_ns
+        }
+        .FetchEnd { now_ns } => {
+            if s.inflight_fetches > 0u32 {
+                s.inflight_fetches = s.inflight_fetches - 1u32
+            }
+            s.last_activity_ns = now_ns
+            now_ns
+        }
+        .NavStart { now_ns } => {
+            s.saw_reaction = true
+            s.pending_navs = s.pending_navs + 1u32
+            s.last_activity_ns = now_ns
+            now_ns
+        }
+        .NavEnd { now_ns } => {
+            if s.pending_navs > 0u32 {
+                s.pending_navs = s.pending_navs - 1u32
+            }
+            s.last_activity_ns = now_ns
+            now_ns
+        }
+        .DialogOpen { now_ns } => {
+            s.open_dialogs = s.open_dialogs + 1u32
+            s.last_activity_ns = now_ns
+            return .DialogOpened
+        }
+        .PredicateHit { .. } => return .PredicateMatched,
+    }
+
+    let elapsed = if now_ns >= s.start_ns { now_ns - s.start_ns } else { 0u64 }
+    if elapsed >= s.config.timeout_ns {
+        return .TimedOut
+    }
+
+    if !s.saw_reaction {
+        if elapsed >= s.config.reaction_window_ns {
+            return .NoReaction
+        }
+        return .Waiting
+    }
+
+    if s.pending_navs == 0u32 && s.inflight_fetches == 0u32 {
+        let quiet = if now_ns >= s.last_activity_ns { now_ns - s.last_activity_ns } else { 0u64 }
+        if quiet >= s.config.quiet_window_ns {
+            return .Settled
+        }
+    }
+    .Waiting
+}

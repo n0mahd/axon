@@ -1,0 +1,32 @@
+# axon
+
+Blazing-fast, agent-native browser & GUI driver written in [Blood](https://github.com/anomalyco/blood).
+
+Playwright and traditional GUI drivers were built for human-authored test scripts—not AI agents. They dump 20k+ tokens of noisy DOM/AX trees, burn 5–10 LLM round-trips per simple flow, and spawn 500 MB–1.5 GB Chromium processes per session.
+
+`axon` rebuilds browser and desktop automation from first principles for agents:
+
+- **Two-binary architecture:** a microscopic native CLI (`axon`, `<1 ms` startup) talking over a local Unix socket (`0600`) to a persistent Blood daemon (`axond`, ~5–15 MB RSS) attached to your warm browser/desktop.
+- **Cache-resident SoA snapshots + Merkle diffing:** every page/window snapshot lives in flat Structure-of-Arrays columns with a single contiguous UTF-8 string slab and bottom-up 64-bit Merkle hashes. Diffing two 5,000-node trees skips unchanged subtrees in O(1).
+- **Delta-first, token-budgeted output:** actions wait for event-driven quiescence and return only `+ / - / ~` changes plus passive console/network errors—never the whole page again.
+- **Triple-guarded `@refs`:** every `@b1`/`@i2` handle binds to `(gen, backend_id, structural fingerprint)` so shifted list rows fail fast instead of clicking the wrong button.
+- **Batched `do` steps:** collapse multi-step form fills and guards (`if @btn:"Accept" click`) into a single CLI call and a single LLM turn.
+- **Unified `Driver` effect:** pure Blood CDP driver first (`pkg/cdp`), designed so native macOS AX / Linux AT-SPI2 backends (`pkg/native`) plug into the exact same core tree, differ, ref guard, and CLI.
+
+## Workspace layout
+
+| Path | Role | Capabilities |
+|---|---|---|
+| `pkg/core` | SoA snapshot arena, Merkle tree diff, guarded refs, priority token pruner, batch DSL, settle state machine, unified `Driver` service | `caps: []` (100% pure Blood) |
+| `pkg/cdp` | Pure Blood CDP wire protocol (pipe + multiplexed WebSocket) and 1-RTT isolated-world collector | `.Net`, `.Process`, `.Clock`, `.Scheduler` |
+| `apps/axond` | Persistent daemon managing warm sessions, snapshot generations, and Unix socket IPC | Host |
+| `apps/axon` | Minimal native CLI client talking to `axond` | Minimal socket/stdio |
+| `skill/SKILL.md` | Agent skill teaching the 6-command `axon` workflow | — |
+
+## Quick check
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood check
+blood test
+```

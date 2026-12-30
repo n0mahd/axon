@@ -1,0 +1,3 @@
+namespace axon.cdp
+
+pub fn protocol_version() -> str { "1.3" }

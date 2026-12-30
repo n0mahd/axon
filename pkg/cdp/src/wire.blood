@@ -1,0 +1,286 @@
+namespace axon.cdp
+
+/// RFC 6455 WebSocket opcodes.
+pub const WS_OP_CONT: u8 = 0x0u8
+pub const WS_OP_TEXT: u8 = 0x1u8
+pub const WS_OP_BIN: u8 = 0x2u8
+pub const WS_OP_CLOSE: u8 = 0x8u8
+pub const WS_OP_PING: u8 = 0x9u8
+pub const WS_OP_PONG: u8 = 0xAu8
+
+@derive(Show)
+pub struct WireError {
+    pub detail: str
+}
+
+/// Encode a single masked RFC 6455 client WebSocket frame (zero external deps).
+pub fn encode_ws_client_frame(opcode: u8, payload: [u8], mask_key: [u8; 4]) -> std.bytes.Bytes {
+    let n = payload.len()
+    let out = std.bytes.Bytes.with_capacity(n + 14)
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8)) // FIN=1
+
+    if n < 126 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if n <= 65535 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_u64_be(n)
+    }
+
+    out.push_byte(mask_key[0])
+    out.push_byte(mask_key[1])
+    out.push_byte(mask_key[2])
+    out.push_byte(mask_key[3])
+
+    for i in 0..n {
+        let m = mask_key[i & 3]
+        out.push_byte(payload[i] ^ m)
+    }
+    out
+}
+
+pub struct DecodedWsFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+/// Try to decode one RFC 6455 frame from `buf`. Returns `.None` when more bytes are needed.
+pub fn try_decode_ws_frame(buf: [u8]) -> Option<DecodedWsFrame> fails { WireError } {
+    if buf.len() < 2 {
+        return .None
+    }
+    let b0 = buf[0]
+    let b1 = buf[1]
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0Fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len_code = b1 & 0x7Fu8
+
+    let pos: u64 = 2
+    let payload_len: u64 = 0
+    if len_code < 126u8 {
+        payload_len = len_code.to_u64()
+    } else if len_code == 126u8 {
+        if buf.len() < 4 { return .None }
+        payload_len = (buf[2].to_u64() << 8u64) | buf[3].to_u64()
+        pos = 4
+    } else {
+        if buf.len() < 10 { return .None }
+        payload_len = (buf[2].to_u64() << 56u64)
+            | (buf[3].to_u64() << 48u64)
+            | (buf[4].to_u64() << 40u64)
+            | (buf[5].to_u64() << 32u64)
+            | (buf[6].to_u64() << 24u64)
+            | (buf[7].to_u64() << 16u64)
+            | (buf[8].to_u64() << 8u64)
+            | buf[9].to_u64()
+        pos = 10
+    }
+
+    let mask_bytes: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    if masked {
+        if buf.len() < pos + 4 { return .None }
+        mask_bytes = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]
+        pos += 4
+    }
+
+    if payload_len > 64 * 1024 * 1024 {
+        fail WireError { detail: "websocket frame exceeds 64 MiB safety cap" }
+    }
+    if buf.len() < pos + payload_len {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(payload_len)
+    if masked {
+        for i in 0..payload_len {
+            out.push_byte(buf[pos + i] ^ mask_bytes[i & 3])
+        }
+    } else {
+        out.push_bytes(buf[pos..(pos + payload_len)])
+    }
+
+    .Some(DecodedWsFrame {
+        fin,
+        opcode,
+        payload: std.bytes.Bytes.into_vec(move out),
+        consumed: pos + payload_len,
+    })
+}
+
+/// Encode a CDP JSON-RPC command frame.
+pub fn encode_cdp_cmd(id: u64, method: str, params_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + method.len() + params_json.len())
+    out.push_str("{\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":")
+    out.push_str(std.json.encode(method))
+    if !params_json.is_empty() {
+        out.push_str(",\"params\":")
+        out.push_str(params_json)
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Parse Chrome/Ardia `GET /json/list` output into TargetInfo + ws paths.
+pub struct DiscoveredTarget {
+    pub info: axon.core.TargetInfo
+    pub ws_url: str
+}
+
+pub fn parse_json_list_targets(body: str) -> Vec<DiscoveredTarget> fails { WireError } {
+    let out: Vec<DiscoveredTarget> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let idx: u64 = 0
+    while true {
+        let elem = cur.next_elem() catch {
+            e => fail WireError { detail: "bad /json/list json: ${e}" }
+        }
+        let .Some(item) = elem else { break }
+        let kind = match item.get_field("type") ?? .None {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        if kind != "page" {
+            continue
+        }
+        idx += 1
+        let title = match item.get_field("title") ?? .None {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let url = match item.get_field("url") ?? .None {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let ws_url = match item.get_field("webSocketDebuggerUrl") ?? .None {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        out.push(DiscoveredTarget {
+            info: axon.core.TargetInfo {
+                id: "tab:${idx}",
+                kind: "tab",
+                title,
+                url,
+            },
+            ws_url,
+        })
+    }
+    out
+}
+
+priv fn row_i64(row: std.json.Cursor, idx: u64, fallback: i64) -> i64 {
+    (try { row.index(idx)?.as_i64()? }).ok() ?? fallback
+}
+
+priv fn row_u64(row: std.json.Cursor, idx: u64, fallback: u64) -> u64 {
+    (try { row.index(idx)?.as_u64()? }).ok() ?? fallback
+}
+
+priv fn row_str(row: std.json.Cursor, idx: u64) -> str {
+    (try { row.index(idx)?.as_str()? }).ok() ?? ""
+}
+
+/// Decode the 1-RTT flat collector JSON payload directly into a finalized SoA Snapshot!
+pub fn decode_flat_wire_snapshot(target_id: str, gen: u32, wire_json: str) -> axon.core.Snapshot fails { WireError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(wire_json).view_of())
+    let title = match cur.get_field("t") ?? .None {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let url = match cur.get_field("u") ?? .None {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let vw = (cur.i64_or("vw", 1280) ?? 1280).to_u16()
+    let vh = (cur.i64_or("vh", 800) ?? 800).to_u16()
+    let sy = (cur.i64_or("sy", 0) ?? 0).to_u32()
+    let sm = (cur.i64_or("sm", 0) ?? 0).to_u32()
+
+    let snap = axon.core.Snapshot.new(gen, target_id, title, url, vw, vh, sy, sm)
+    let nodes_opt = cur.get_field("n") catch {
+        e => fail WireError { detail: "missing n field: ${e}" }
+    }
+    if nodes_opt is .Some(arr) {
+        let a = arr
+        while true {
+            let elem = a.next_elem() catch {
+                e => fail WireError { detail: "bad node tuple: ${e}" }
+            }
+            let .Some(row) = elem else { break }
+            let p_raw = row_i64(row, 0, -1)
+            let parent = if p_raw < 0 { axon.core.NONE_IDX } else { p_raw.to_u32() }
+            let role = row_u64(row, 1, 18).to_u8()
+            let flags = row_u64(row, 2, 0).to_u16()
+            let x = row_i64(row, 3, 0).to_i16()
+            let y = row_i64(row, 4, 0).to_i16()
+            let w = row_i64(row, 5, 0).to_i16()
+            let h = row_i64(row, 6, 0).to_i16()
+            let bid = row_u64(row, 7, 0)
+            let name = row_str(row, 8)
+            let val = row_str(row, 9)
+            let row_key = row_str(row, 10)
+
+            let _ = snap.add_node(
+                parent,
+                role,
+                flags,
+                axon.core.RectI16 { x, y, w, h },
+                bid,
+                name,
+                val,
+                row_key,
+            )
+        }
+    }
+    snap.finalize()
+    snap
+}
+
+/// Extract passive telemetry (console errors, failed network requests, JS dialogs)
+/// from an unsolicited CDP push event JSON message.
+pub fn extract_cdp_telemetry(msg_json: str) -> Option<axon.core.TelemetryEvent> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(msg_json).view_of())
+    let method = match cur.get_field("method") ?? .None {
+        .Some(v) => v.as_str() ?? "",
+        .None => return .None,
+    }
+    let params = match cur.get_field("params") ?? .None {
+        .Some(p) => p,
+        .None => return .None,
+    }
+
+    match method {
+        "Runtime.exceptionThrown" => {
+            let text = match params.get_field("exceptionDetails") ?? .None {
+                .Some(d) => match d.get_field("text") ?? .None {
+                    .Some(t) => t.as_str() ?? "uncaught exception",
+                    .None => "uncaught exception",
+                },
+                .None => "uncaught exception",
+            }
+            .Some(axon.core.TelemetryEvent { kind: "js.exception", message: text })
+        }
+        "Network.loadingFailed" => {
+            let err_text = match params.get_field("errorText") ?? .None {
+                .Some(t) => t.as_str() ?? "network failure",
+                .None => "network failure",
+            }
+            .Some(axon.core.TelemetryEvent { kind: "net.fail", message: err_text })
+        }
+        "Page.javascriptDialogOpening" => {
+            let msg = match params.get_field("message") ?? .None {
+                .Some(t) => t.as_str() ?? "dialog",
+                .None => "dialog",
+            }
+            .Some(axon.core.TelemetryEvent { kind: "dialog", message: msg })
+        }
+        _ => .None,
+    }
+}
