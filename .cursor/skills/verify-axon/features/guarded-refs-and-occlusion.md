@@ -29,5 +29,5 @@ Preconditions:
 
 ## Gotchas
 
-- `axond` refreshes its cached snapshot after every successful `axon do` and matches shifted table rows by stable row keys when still present in the DOM; removing a control (such as dismissing the modal) invalidates its `@ref` immediately so reuse fails fast with `unknown_ref`.
+- `axon daemon` refreshes its cached snapshot after every successful `axon do` and matches shifted table rows by stable row keys when still present in the DOM; removing a control (such as dismissing the modal) invalidates its `@ref` immediately so reuse fails fast with `unknown_ref`.
 - Do not blindly pass `--force` to bypass occlusion; prefer dismissing the named blocker ref (`@d1`) first so the user-visible flow matches real interaction.

@@ -1,9 +1,9 @@
-namespace axon.daemon
+namespace axon
 
 /// Hard safety cap for an incoming IPC request payload (4 MiB).
 const MAX_IPC_REQ_BYTES: u64 = 4 * 1024 * 1024
 
-/// Default bounded client socket I/O timeout (5 seconds) so a stalled client never wedges axond.
+/// Default bounded client socket I/O timeout (5 seconds) so a stalled client never wedges `axon daemon`.
 const CLIENT_IO_TIMEOUT_MS: u64 = 5000u64
 
 /// Hard cap for `OP_WATCH` timeout (30 seconds).
@@ -130,6 +130,7 @@ struct ResolvedWin {
 /// - Monotonically assigned stable `@win:N` handles per AT-SPI2 window `<bus>:<path>`
 /// - Per-target `last_snap` and `next_gen` for O(1) Merkle diffs and live triple-guarded `@ref` verification
 pub struct DaemonState {
+    pub cdp_host: str
     pub cdp_port: u16
     pub next_tab_num: u64
     pub known_cdp_ids: Vec<str>
@@ -145,8 +146,9 @@ pub struct DaemonState {
     pub running: bool
 }
 
-pub fn DaemonState.new(cdp_port: u16) -> DaemonState {
+pub fn DaemonState.new(cdp_host: str, cdp_port: u16) -> DaemonState {
     DaemonState {
+        cdp_host: cdp_host.clone(),
         cdp_port,
         next_tab_num: 1u64,
         known_cdp_ids: [],
@@ -161,19 +163,6 @@ pub fn DaemonState.new(cdp_port: u16) -> DaemonState {
         next_gens: Map.new<str, u32>(),
         running: true,
     }
-}
-
-pub fn default_sock_path() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("AXON_SOCKET") is .Some(p) {
-        if !p.is_empty() { return p }
-    }
-    if std.sys.Env.var("AXON_SOCK") is .Some(p) {
-        if !p.is_empty() { return p }
-    }
-    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) {
-        if !dir.is_empty() { return "${dir}/axond.sock" }
-    }
-    "/tmp/axond.sock"
 }
 
 /// Extract the stable CDP `targetId` from a target's `webSocketDebuggerUrl`
@@ -521,7 +510,7 @@ pub fn rewrite_step_target(step: axon.core.Step, live_handle: str) -> axon.core.
 /// Pure control-plane handler for opcodes that need zero host I/O.
 pub fn handle_control_request(mut st: DaemonState, op: u8, warm_sessions: u64) -> Option<(u8, str)> {
     if op == axon.core.OP_PING {
-        return .Some((axon.core.OP_RESP_OK, "pong axond/0.1.0 cdp=127.0.0.1:${st.cdp_port} sessions=${warm_sessions}\n"))
+        return .Some((axon.core.OP_RESP_OK, "pong axon/0.1.0 cdp=${st.cdp_host}:${st.cdp_port} sessions=${warm_sessions}\n"))
     }
     if op == axon.core.OP_SHUTDOWN {
         st.running = false
@@ -566,7 +555,7 @@ pub fn handle_request(mut st: DaemonState, mut pool: SessionPool, op: u8, payloa
 
         let out = std.bytes.Bytes.with_capacity(256)
         if resolved_tabs.is_empty() && resolved_wins.is_empty() {
-            out.push_str("(no open page targets on 127.0.0.1:${st.cdp_port})\n")
+            out.push_str("(no open page targets on ${st.cdp_host}:${st.cdp_port})\n")
         } else {
             for i in 0..resolved_tabs.len() {
                 let r = resolved_tabs[i]
@@ -1328,12 +1317,12 @@ fn handle_client_conn(mut st: DaemonState, mut pool: SessionPool, move conn: std
 {
     defer std.sys.Net.close_quiet(move conn)
     std.sys.Net.set_nonblocking(conn, true) catch {
-        e => std.sys.Stdio.eprintln("axond: set_nonblocking client warning: ${e}")
+        e => std.sys.Stdio.eprintln("axon daemon: set_nonblocking client warning: ${e}")
     }
 
     let hdr = read_exact_timeout(conn, 8u64, CLIENT_IO_TIMEOUT_MS) catch {
         e => {
-            std.sys.Stdio.eprintln("axond: read header error (${e.code}): ${e.detail}")
+            std.sys.Stdio.eprintln("axon daemon: read header error (${e.code}): ${e.detail}")
             return
         }
     }
@@ -1345,7 +1334,7 @@ fn handle_client_conn(mut st: DaemonState, mut pool: SessionPool, move conn: std
             } else if len > 0u32 {
                 let body_bytes = read_exact_timeout(conn, len.to_u64(), CLIENT_IO_TIMEOUT_MS) catch {
                     e => {
-                        std.sys.Stdio.eprintln("axond: read body error (${e.code}): ${e.detail}")
+                        std.sys.Stdio.eprintln("axon daemon: read body error (${e.code}): ${e.detail}")
                         return
                     }
                 }
@@ -1359,165 +1348,145 @@ fn handle_client_conn(mut st: DaemonState, mut pool: SessionPool, move conn: std
     }
 
     send_ipc_reply_timeout(conn, reply, CLIENT_IO_TIMEOUT_MS) catch {
-        e => std.sys.Stdio.eprintln("axond: send reply error (${e.code}): ${e.detail}")
+        e => std.sys.Stdio.eprintln("axon daemon: send reply error (${e.code}): ${e.detail}")
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        let sock_path = default_sock_path()
-        let cdp_port: u16 = 9222u16
-        if std.sys.Env.var("AXON_CDP_PORT") is .Some(p_str) {
-            cdp_port = (std.num.parse_u64(p_str) ?? 9222).to_u16()
+pub fn run_daemon(sock_path: str, cdp_host: str, cdp_port: u16) -> u8
+    needs { std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.sys.Stdio }
+{
+    // Remove stale socket file if present, then bind atomically with 0o600 permissions.
+    if std.sys.Fs.exists(sock_path) ?? false {
+        std.sys.Fs.remove(sock_path) catch {
+            e => std.sys.Stdio.eprintln("axon daemon: warning removing stale socket ${sock_path}: ${e}")
         }
-
-        let i: u64 = 0
-        while i < args.len() {
-            if (args[i] == "--sock" || args[i] == "--socket") && i + 1 < args.len() {
-                sock_path = args[i + 1].clone()
-                i += 2
-            } else if args[i] == "--cdp-port" && i + 1 < args.len() {
-                cdp_port = (std.num.parse_u64(args[i + 1]) ?? 9222).to_u16()
-                i += 2
-            } else {
-                i += 1
-            }
+    }
+    let listener = std.sys.Unix.listen_with_mode(sock_path, 64i32, 0o600u32) catch {
+        e => {
+            std.sys.Stdio.eprintln("axon daemon: failed to bind ${sock_path}: ${e}")
+            return 1u8
         }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        e => std.sys.Stdio.eprintln("axon daemon: set_nonblocking listener warning: ${e}")
+    }
 
-        // Remove stale socket file if present, then bind atomically with 0o600 permissions.
-        if std.sys.Fs.exists(sock_path) ?? false {
+    let sig_list: Vec<std.sys.Signal> = [.Int, .Term]
+    let sig_watcher = std.sys.Signals.open(sig_list) catch {
+        e => {
+            std.sys.Stdio.eprintln("axon daemon: failed to install signal handlers: ${e}")
             std.sys.Fs.remove(sock_path) catch {
-                e => std.sys.Stdio.eprintln("axond: warning removing stale socket ${sock_path}: ${e}")
+                re => std.sys.Stdio.eprintln("axon daemon: warning removing ${sock_path}: ${re}")
             }
+            return 1u8
         }
-        let listener = std.sys.Unix.listen_with_mode(sock_path, 64i32, 0o600u32) catch {
-            e => {
-                std.sys.Stdio.eprintln("axond: failed to bind ${sock_path}: ${e}")
-                return 1u8
-            }
+    }
+    defer {
+        std.sys.Signals.close(move sig_watcher) catch {
+            e => std.sys.Stdio.eprintln("axon daemon: warning closing signal watcher: ${e}")
         }
-        defer std.sys.Net.close_quiet(move listener)
-        std.sys.Net.set_nonblocking(listener, true) catch {
-            e => std.sys.Stdio.eprintln("axond: set_nonblocking listener warning: ${e}")
-        }
+    }
 
-        let sig_list: Vec<std.sys.Signal> = [.Int, .Term]
-        let sig_watcher = std.sys.Signals.open(sig_list) catch {
-            e => {
-                std.sys.Stdio.eprintln("axond: failed to install signal handlers: ${e}")
-                std.sys.Fs.remove(sock_path) catch {
-                    re => std.sys.Stdio.eprintln("axond: warning removing ${sock_path}: ${re}")
-                }
-                return 1u8
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("axon daemon: failed to open poller: ${e}")
+            std.sys.Fs.remove(sock_path) catch {
+                re => std.sys.Stdio.eprintln("axon daemon: warning removing ${sock_path}: ${re}")
             }
+            return 1u8
         }
-        defer {
-            std.sys.Signals.close(move sig_watcher) catch {
-                e => std.sys.Stdio.eprintln("axond: warning closing signal watcher: ${e}")
-            }
+    }
+    defer {
+        std.sys.Poll.close(mut poller) catch {
+            e => std.sys.Stdio.eprintln("axon daemon: warning closing poller: ${e}")
         }
+    }
 
-        let poller = std.sys.Poll.open() catch {
-            e => {
-                std.sys.Stdio.eprintln("axond: failed to open poller: ${e}")
-                std.sys.Fs.remove(sock_path) catch {
-                    re => std.sys.Stdio.eprintln("axond: warning removing ${sock_path}: ${re}")
-                }
-                return 1u8
+    std.sys.Poll.register(
+        mut poller,
+        listener.borrow().raw_fd(),
+        std.sys.Token { raw: POLL_TOKEN_LISTENER },
+        std.sys.Interest.of(.Readable),
+    ) catch {
+        e => {
+            std.sys.Stdio.eprintln("axon daemon: failed to register listener: ${e}")
+            std.sys.Fs.remove(sock_path) catch {
+                re => std.sys.Stdio.eprintln("axon daemon: warning removing ${sock_path}: ${re}")
             }
+            return 1u8
         }
-        defer {
-            std.sys.Poll.close(mut poller) catch {
-                e => std.sys.Stdio.eprintln("axond: warning closing poller: ${e}")
-            }
-        }
+    }
 
+    if std.sys.Signals.poll_fd(sig_watcher) is .Some(sfd) {
         std.sys.Poll.register(
             mut poller,
-            listener.borrow().raw_fd(),
-            std.sys.Token { raw: POLL_TOKEN_LISTENER },
+            sfd.raw_fd(),
+            std.sys.Token { raw: POLL_TOKEN_SIGNAL },
             std.sys.Interest.of(.Readable),
         ) catch {
+            e => std.sys.Stdio.eprintln("axon daemon: warning registering signal fd: ${e}")
+        }
+    }
+
+    std.sys.Stdio.eprintln("axon daemon: listening on ${sock_path} (cdp=${cdp_host}:${cdp_port})")
+    let st = DaemonState.new(cdp_host, cdp_port)
+    let pool = SessionPool.new()
+    let events: Vec<std.sys.PollEvent> = []
+
+    while st.running {
+        if (try std.sys.Signals.try_recv(sig_watcher)) is .Ok(.Some(sig)) {
+            std.sys.Stdio.eprintln("axon daemon: received signal ${sig}, shutting down cleanly")
+            st.running = false
+            break
+        }
+
+        events.clear()
+        let n_ready = std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000u64)) catch {
             e => {
-                std.sys.Stdio.eprintln("axond: failed to register listener: ${e}")
-                std.sys.Fs.remove(sock_path) catch {
-                    re => std.sys.Stdio.eprintln("axond: warning removing ${sock_path}: ${re}")
+                std.sys.Stdio.eprintln("axon daemon: poll wait interrupted: ${e}")
+                0u64
+            }
+        }
+        if n_ready == 0u64 {
+            continue
+        }
+
+        for ev_i in 0..events.len() {
+            let tok = events[ev_i].token.raw
+            if tok == POLL_TOKEN_SIGNAL {
+                if (try std.sys.Signals.try_recv(sig_watcher)) is .Ok(.Some(sig)) {
+                    std.sys.Stdio.eprintln("axon daemon: received signal ${sig}, shutting down cleanly")
+                } else {
+                    std.sys.Stdio.eprintln("axon daemon: signal received, shutting down cleanly")
                 }
-                return 1u8
-            }
-        }
-
-        if std.sys.Signals.poll_fd(sig_watcher) is .Some(sfd) {
-            std.sys.Poll.register(
-                mut poller,
-                sfd.raw_fd(),
-                std.sys.Token { raw: POLL_TOKEN_SIGNAL },
-                std.sys.Interest.of(.Readable),
-            ) catch {
-                e => std.sys.Stdio.eprintln("axond: warning registering signal fd: ${e}")
-            }
-        }
-
-        std.sys.Stdio.eprintln("axond: listening on ${sock_path} (cdp=127.0.0.1:${cdp_port})")
-        let st = DaemonState.new(cdp_port)
-        let pool = SessionPool.new()
-        let events: Vec<std.sys.PollEvent> = []
-
-        while st.running {
-            if (try std.sys.Signals.try_recv(sig_watcher)) is .Ok(.Some(sig)) {
-                std.sys.Stdio.eprintln("axond: received signal ${sig}, shutting down cleanly")
                 st.running = false
                 break
             }
-
-            events.clear()
-            let n_ready = std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000u64)) catch {
-                e => {
-                    std.sys.Stdio.eprintln("axond: poll wait interrupted: ${e}")
-                    0u64
-                }
-            }
-            if n_ready == 0u64 {
-                continue
-            }
-
-            for ev_i in 0..events.len() {
-                let tok = events[ev_i].token.raw
-                if tok == POLL_TOKEN_SIGNAL {
-                    if (try std.sys.Signals.try_recv(sig_watcher)) is .Ok(.Some(sig)) {
-                        std.sys.Stdio.eprintln("axond: received signal ${sig}, shutting down cleanly")
-                    } else {
-                        std.sys.Stdio.eprintln("axond: signal received, shutting down cleanly")
+            if tok == POLL_TOKEN_LISTENER {
+                let conn = std.sys.Unix.accept(listener) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("axon daemon: accept error: ${e}")
+                        continue
                     }
-                    st.running = false
-                    break
                 }
-                if tok == POLL_TOKEN_LISTENER {
-                    let conn = std.sys.Unix.accept(listener) catch {
-                        e => {
-                            std.sys.Stdio.eprintln("axond: accept error: ${e}")
-                            continue
-                        }
-                    }
-                    handle_client_conn(mut st, mut pool, move conn)
-                }
+                handle_client_conn(mut st, mut pool, move conn)
             }
         }
-
-        pool.close_all()
-        std.sys.Fs.remove(sock_path) catch {
-            e => std.sys.Stdio.eprintln("axond: warning cleaning up ${sock_path}: ${e}")
-        }
-        0u8
     }
+
+    pool.close_all()
+    std.sys.Fs.remove(sock_path) catch {
+        e => std.sys.Stdio.eprintln("axon daemon: warning cleaning up ${sock_path}: ${e}")
+    }
+    0u8
 }
 
 test "daemon control plane answers ping with session count and clean shutdown" {
-    let st = DaemonState.new(9222u16)
+    let st = DaemonState.new("127.0.0.1", 9222u16)
     let .Some((op1, msg1)) = handle_control_request(mut st, axon.core.OP_PING, 2u64) else { assert false; return }
     assert op1 == axon.core.OP_RESP_OK
-    assert msg1.contains("pong axond/0.1.0 cdp=127.0.0.1:9222 sessions=2")
+    assert msg1.contains("pong axon/0.1.0 cdp=127.0.0.1:9222 sessions=2")
     assert st.running
 
     let .Some((op2, msg2)) = handle_control_request(mut st, axon.core.OP_SHUTDOWN, 2u64) else { assert false; return }
@@ -1527,7 +1496,7 @@ test "daemon control plane answers ping with session count and clean shutdown" {
 }
 
 test "stable tab handles survive tab reordering and closing without shifting" {
-    let st = DaemonState.new(9222u16)
+    let st = DaemonState.new("127.0.0.1", 9222u16)
     let batch1: Vec<axon.cdp.DiscoveredTarget> = [
         axon.cdp.DiscoveredTarget {
             info: axon.core.TargetInfo { id: "tab:1", kind: "tab", title: "A", url: "https://a" },
@@ -1580,7 +1549,7 @@ test "telemetry filter matches kind and message case-insensitively" {
 }
 
 test "stable native win handles survive reordering and closing without shifting" {
-    let st = DaemonState.new(9222u16)
+    let st = DaemonState.new("127.0.0.1", 9222u16)
     let w1: Vec<axon.core.TargetInfo> = [
         axon.core.TargetInfo { id: ":1.10:/org/a11y/atspi/accessible/1", kind: "win", title: "Calc", url: "atspi://calc" },
         axon.core.TargetInfo { id: ":1.11:/org/a11y/atspi/accessible/2", kind: "win", title: "Notes", url: "atspi://notes" },

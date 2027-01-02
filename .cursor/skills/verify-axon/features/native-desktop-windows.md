@@ -1,6 +1,6 @@
 # Native desktop windows
 
-Native desktop windows let an agent discover, snapshot, and drive Linux desktop applications (`@win:N`) over AT-SPI2 / D-Bus through the exact same `axond` daemon, SoA snapshot outline, Merkle diff, and triple-guarded `@ref` pipeline used for browser tabs (`@tab:N`).
+Native desktop windows let an agent discover, snapshot, and drive Linux desktop applications (`@win:N`) over AT-SPI2 / D-Bus through the exact same `axon daemon`, SoA snapshot outline, Merkle diff, and triple-guarded `@ref` pipeline used for browser tabs (`@tab:N`).
 
 ## Sub-features
 
@@ -9,7 +9,7 @@ Native desktop windows let an agent discover, snapshot, and drive Linux desktop 
 - `native-do-batch` executes batched native steps (`fill`, `click`, `if @ref click`, `wait "<text>"`) and returns compact `+ / - / ~` Merkle deltas.
 - `native-stale-gone` fails fast with `stale_gone` when a guarded `@ref` disappears mid-batch before a subsequent step acts on it.
 - `native-unsupported-verb` fails fast with `unsupported_native_step` when a browser-only verb (`goto`, `select`, `press`, `scroll`) is sent to a `@win:N` target.
-- `unified-tab-and-win` proves a single `axond` instance serves both `@tab:1` (Chromium CDP) and `@win:1` (Linux AT-SPI2) side by side without restarting or colliding.
+- `unified-tab-and-win` proves a single `axon daemon` instance serves both `@tab:1` (Chromium CDP) and `@win:1` (Linux AT-SPI2) side by side without restarting or colliding.
 
 ## How to get to it (user POV)
 
@@ -22,15 +22,15 @@ Native desktop windows let an agent discover, snapshot, and drive Linux desktop 
 
 Preconditions:
 
-- Isolated unified native + browser stack launched by `.cursor/skills/verify-axon/scripts/verify-axon.sh run-native-suite` (private `dbus-daemon --session`, `at-spi2-registryd`, `broadwayd`, `native-gtk-fixture.py`, `fixture-server.py`, headless Chromium, and one `dist/axond` on a `0600` Unix socket).
+- Isolated unified native + browser stack launched by `.cursor/skills/verify-axon/scripts/verify-axon.sh run-native-suite` (private `dbus-daemon --session`, `at-spi2-registryd`, `broadwayd`, `native-gtk-fixture.py`, `fixture-server.py`, headless Chromium, and one `dist/axon daemon` on a `0600` Unix socket).
 - `AT_SPI_BUS_ADDRESS` points at the isolated session bus socket so host desktop sessions are untouched.
 
-- **Unified target discovery.** List both browser and native desktop targets from one `axond` instance. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label n1-targets -- targets`. Exit code `0` and stdout contains both `@tab:1` (`Axon Verification Workbench`) and `@win:1` (`Axon Native Verification Fixture`, `atspi://...`).
+- **Unified target discovery.** List both browser and native desktop targets from one `axon daemon` instance. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label n1-targets -- targets`. Exit code `0` and stdout contains both `@tab:1` (`Axon Verification Workbench`) and `@win:1` (`Axon Native Verification Fixture`, `atspi://...`).
 - **Native window snapshot.** Capture the GTK3 fixture window outline. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label n2-snap-win -- snap @win:1`. Exit code `0` and stdout includes the text input (`@iN`), `Apply Note` button (`@bN`), `Remove Action` button (`@bN`), and initial `Status: ready` label.
 - **Batched native fill, click, and wait.** Fill the entry, click `Apply Note`, and wait for the updated label in one batch. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label n3-do-batch -- do @win:1 'fill <@iN> "hello native"' 'click <@bApply>' 'wait "Applied: hello native" --timeout 3000'`. Exit code `0`, stdout prints `ok do (3/3)` and a Merkle delta containing `Applied: hello native`.
 - **Live `stale_gone` guard.** Remove the action button and immediately attempt to click its now-gone `@ref` in the same batch. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label n4-stale-gone -- do @win:1 'click <@bRemove>' 'click <@bApply>'`. Exit code `1` and stderr prints `stale_gone`.
 - **Unsupported browser-only verb rejection.** Attempt `goto` on `@win:1`. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label n5-unsupported-goto -- do @win:1 'goto http://127.0.0.1/'`. Exit code `1` and stderr prints `unsupported_native_step`.
-- **Side-by-side browser snapshot.** Confirm the same `axond` instance still drives Chromium cleanly. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label n6-snap-tab -- snap @tab:1 --collapse-nav`. Exit code `0` and stdout contains `Axon Verification Workbench`.
+- **Side-by-side browser snapshot.** Confirm the same `axon daemon` instance still drives Chromium cleanly. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label n6-snap-tab -- snap @tab:1 --collapse-nav`. Exit code `0` and stdout contains `Axon Verification Workbench`.
 
 ## Gotchas
 

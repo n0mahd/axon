@@ -19,7 +19,7 @@ Batched actions let an agent collapse multi-step browser interactions (filling i
 Preconditions:
 
 - Isolated stack is healthy (`verify-axon.sh doctor` exits `0`).
-- A fresh `axon snap @tab:1 --collapse-nav` has been captured so `axond` holds the current snapshot generation and you know the exact `@ref` IDs for `Environment Name` (`<ENV_INPUT>`), `Access Scope` (`<SCOPE_SELECT>`), and `Create Token` (`<CREATE_BTN>`).
+- A fresh `axon snap @tab:1 --collapse-nav` has been captured so `axon daemon` holds the current snapshot generation and you know the exact `@ref` IDs for `Environment Name` (`<ENV_INPUT>`), `Access Scope` (`<SCOPE_SELECT>`), and `Create Token` (`<CREATE_BTN>`).
 
 - **Batch fill, select, and submit.** Fill `Environment Name` with `staging`, select `write`, and click `Create Token` in one call. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label do-create-token -- do @tab:1 'fill <ENV_INPUT> "staging"' 'select <SCOPE_SELECT> "write"' 'click <CREATE_BTN>'`. Exit code `0` and stdout prints `ok do (3/3) (...) -> gen:<N>` with `~` and `+` Merkle delta lines showing `Token created: staging (write, audit=off)` and `+ btn @b... "Revoke staging"`.
 - **Verify persisted DOM state.** Capture a follow-up snapshot to confirm the new row and status banner persist. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label snap-after-create -- snap @tab:1 --collapse-nav`. Exit code `0` and stdout includes `Token created: staging (write, audit=off)` and `Revoke staging`.
