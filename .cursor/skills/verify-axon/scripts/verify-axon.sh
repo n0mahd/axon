@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# verify-axon.sh — Isolated end-to-end verification harness for axon + axond.
+# verify-axon.sh — Isolated end-to-end verification harness for single-binary axon (`axon` + `axon daemon`).
 #
 # Subcommands:
 #   launch [--run-id <id>] [--rebuild]
@@ -83,12 +83,8 @@ kill_exact_pid() {
 
 needs_build() {
   local axon_bin="$REPO_ROOT/dist/axon"
-  local axond_bin="$REPO_ROOT/dist/axond"
-  [[ ! -x "$axon_bin" || ! -x "$axond_bin" ]] && return 0
+  [[ ! -x "$axon_bin" ]] && return 0
   if find "$REPO_ROOT/pkg" "$REPO_ROOT/apps" -name '*.blood' -newer "$axon_bin" -print -quit 2>/dev/null | grep -q .; then
-    return 0
-  fi
-  if find "$REPO_ROOT/pkg" "$REPO_ROOT/apps" -name '*.blood' -newer "$axond_bin" -print -quit 2>/dev/null | grep -q .; then
     return 0
   fi
   return 1
@@ -97,17 +93,15 @@ needs_build() {
 build_binaries() {
   local force="${1:-0}"
   if [[ "$force" == "1" ]] || needs_build; then
-    echo "verify-axon: building dist/axon and dist/axond in $REPO_ROOT ..."
+    echo "verify-axon: building dist/axon in $REPO_ROOT ..."
     (
       cd "$REPO_ROOT"
       mkdir -p dist
       blood load . >/dev/null
-      blood build axon.cli.main -o dist/axon
-      blood build axon.daemon.main -o dist/axond
+      blood build axon.main -o dist/axon
     )
   fi
   [[ -x "$REPO_ROOT/dist/axon" ]] || die "missing compiled binary: $REPO_ROOT/dist/axon"
-  [[ -x "$REPO_ROOT/dist/axond" ]] || die "missing compiled binary: $REPO_ROOT/dist/axond"
 }
 
 cmd_launch() {
@@ -199,27 +193,28 @@ cmd_launch() {
   done
   [[ "$cdp_ready" == "1" ]] || die "headless Chromium CDP failed to expose fixture page (see $logs_dir/chromium.log)"
 
-  # 3. Start compiled axond bound to isolated 0600 Unix socket
-  setsid "$REPO_ROOT/dist/axond" \
-    --sock "$sock_path" \
+  # 3. Start compiled `axon daemon` bound to isolated 0600 Unix socket
+  setsid "$REPO_ROOT/dist/axon" \
+    daemon \
+    --socket "$sock_path" \
     --cdp-port "$cdp_port" \
-    </dev/null >"$logs_dir/axond.log" 2>&1 &
+    </dev/null >"$logs_dir/axon-daemon.log" 2>&1 &
   axond_pid="$!"
-  echo "$axond_pid" >"$pids_dir/axond.pid"
+  echo "$axond_pid" >"$pids_dir/axon-daemon.pid"
 
   local daemon_ready="0"
   for _ in $(seq 1 50); do
-    if [[ -S "$sock_path" ]] && "$REPO_ROOT/dist/axon" --sock "$sock_path" ping >/dev/null 2>&1; then
+    if [[ -S "$sock_path" ]] && "$REPO_ROOT/dist/axon" --sock "$sock_path" --no-spawn ping >/dev/null 2>&1; then
       daemon_ready="1"
       break
     fi
     sleep 0.1
   done
-  [[ "$daemon_ready" == "1" ]] || die "axond failed to respond to axon ping (see $logs_dir/axond.log)"
+  [[ "$daemon_ready" == "1" ]] || die "axon daemon failed to respond to axon ping (see $logs_dir/axon-daemon.log)"
 
   local sock_mode
   sock_mode="$(stat -c '%a' "$sock_path")"
-  [[ "$sock_mode" == "600" ]] || die "axond socket mode is $sock_mode, expected 600 ($sock_path)"
+  [[ "$sock_mode" == "600" ]] || die "axon daemon socket mode is $sock_mode, expected 600 ($sock_path)"
 
   trap - ERR
 
@@ -239,7 +234,6 @@ FIXTURE_PID="$fixture_pid"
 CHROMIUM_PID="$chromium_pid"
 AXOND_PID="$axond_pid"
 AXON_BIN="$REPO_ROOT/dist/axon"
-AXOND_BIN="$REPO_ROOT/dist/axond"
 CLEANED_UP="0"
 EOF
   printf '%s\n' "$run_id" >"$CACHE_BASE/LATEST_RUN_ID"
@@ -251,7 +245,7 @@ EVIDENCE_DIR=$evidence_dir
 AXON_SOCK=$sock_path (mode $sock_mode)
 CDP_PORT=$cdp_port
 FIXTURE_URL=$fixture_url
-PIDS=fixture:$fixture_pid chromium:$chromium_pid axond:$axond_pid
+PIDS=fixture:$fixture_pid chromium:$chromium_pid axon-daemon:$axond_pid
 EOF
 }
 
@@ -282,7 +276,7 @@ cmd_doctor() {
 
   check_item "fixture PID ($FIXTURE_PID) alive" is_pid_alive "$FIXTURE_PID"
   check_item "chromium PID ($CHROMIUM_PID) alive" is_pid_alive "$CHROMIUM_PID"
-  check_item "axond PID ($AXOND_PID) alive" is_pid_alive "$AXOND_PID"
+  check_item "axon daemon PID ($AXOND_PID) alive" is_pid_alive "$AXOND_PID"
   check_item "socket exists ($AXON_SOCK)" test -S "$AXON_SOCK"
   check_item "socket mode is 600" bash -c "[[ \"\$(stat -c '%a' '$AXON_SOCK')\" == '600' ]]"
   check_item "fixture HTTP /health 200" bash -c "curl -fsS 'http://127.0.0.1:${FIXTURE_PORT}/health' >/dev/null"
@@ -704,12 +698,12 @@ cmd_run_suite() {
   eval_out="$(cmd_cli --run-id "$run_id" --label j5-eval-title -- eval @tab:1 "document.title")"
   assert_contains "$eval_out" "Axon Verification Workbench" "j5-eval-title"
 
-  # Isolated auto-spawn + 0600 socket + clean shutdown check
+  # Isolated self-spawn (`axon` spawns `axon daemon`) + 0600 socket + clean shutdown check
   SUITE_AUTOSPAWN_SOCK="$RUN_DIR/autospawn.sock"
   rm -f "$SUITE_AUTOSPAWN_SOCK"
   local auto_ping_out auto_sock_mode auto_shut_out
-  auto_ping_out="$(AXON_CDP_PORT="$CDP_PORT" AXON_DAEMON_BIN="$AXOND_BIN" timeout 10 "$AXON_BIN" --sock "$SUITE_AUTOSPAWN_SOCK" ping)"
-  assert_contains "$auto_ping_out" "pong axond/" "j5-autospawn-ping"
+  auto_ping_out="$(AXON_CDP_PORT="$CDP_PORT" timeout 10 "$AXON_BIN" --sock "$SUITE_AUTOSPAWN_SOCK" ping)"
+  assert_contains "$auto_ping_out" "pong axon/" "j5-autospawn-ping"
   assert_contains "$auto_ping_out" "cdp=127.0.0.1:${CDP_PORT}" "j5-autospawn-ping"
 
   [[ -S "$SUITE_AUTOSPAWN_SOCK" ]] || die "j5-autospawn: socket not created at $SUITE_AUTOSPAWN_SOCK"
@@ -717,7 +711,7 @@ cmd_run_suite() {
   [[ "$auto_sock_mode" == "600" ]] || die "j5-autospawn: socket mode is $auto_sock_mode, expected 600"
 
   SUITE_AUTOSPAWN_PID="$(pgrep -f -- "$SUITE_AUTOSPAWN_SOCK" | head -n 1 || true)"
-  [[ -n "$SUITE_AUTOSPAWN_PID" ]] || die "j5-autospawn: could not locate auto-spawned axond PID for $SUITE_AUTOSPAWN_SOCK"
+  [[ -n "$SUITE_AUTOSPAWN_PID" ]] || die "j5-autospawn: could not locate auto-spawned axon daemon PID for $SUITE_AUTOSPAWN_SOCK"
 
   auto_shut_out="$(timeout 5 "$AXON_BIN" --sock "$SUITE_AUTOSPAWN_SOCK" shutdown)"
   assert_contains "$auto_shut_out" "ok" "j5-autospawn-shutdown"
@@ -903,7 +897,7 @@ cmd_run_native_suite() {
   broadway_display="5"
   local fixture_url="http://127.0.0.1:${fixture_port}/"
 
-  echo "=== [0/6] Launch Isolated D-Bus + AT-SPI2 + Broadway + GTK3 + Chromium + axond ==="
+  echo "=== [0/6] Launch Isolated D-Bus + AT-SPI2 + Broadway + GTK3 + Chromium + axon daemon ==="
 
   # 1. Start isolated D-Bus session daemon for AT-SPI2
   setsid dbus-daemon --session --nofork --address="$dbus_addr" \
@@ -1001,30 +995,31 @@ cmd_run_native_suite() {
   done
   [[ "$cdp_ready" == "1" ]] || die "headless Chromium CDP failed to expose fixture page (see $logs_dir/chromium.log)"
 
-  # 7. Start ONE compiled axond serving both CDP (@tab:1) and AT-SPI2 (@win:1)
+  # 7. Start ONE compiled `axon daemon` serving both CDP (@tab:1) and AT-SPI2 (@win:1)
   setsid env \
     DBUS_SESSION_BUS_ADDRESS="$dbus_addr" \
     AT_SPI_BUS_ADDRESS="$dbus_addr" \
-    "$REPO_ROOT/dist/axond" \
-    --sock "$sock_path" \
+    "$REPO_ROOT/dist/axon" \
+    daemon \
+    --socket "$sock_path" \
     --cdp-port "$cdp_port" \
-    </dev/null >"$logs_dir/axond.log" 2>&1 &
+    </dev/null >"$logs_dir/axon-daemon.log" 2>&1 &
   NATIVE_AXOND_PID="$!"
-  echo "$NATIVE_AXOND_PID" >"$pids_dir/axond.pid"
+  echo "$NATIVE_AXOND_PID" >"$pids_dir/axon-daemon.pid"
 
   local daemon_ready="0"
   for _ in $(seq 1 50); do
-    if [[ -S "$sock_path" ]] && "$REPO_ROOT/dist/axon" --sock "$sock_path" ping >/dev/null 2>&1; then
+    if [[ -S "$sock_path" ]] && "$REPO_ROOT/dist/axon" --sock "$sock_path" --no-spawn ping >/dev/null 2>&1; then
       daemon_ready="1"
       break
     fi
     sleep 0.1
   done
-  [[ "$daemon_ready" == "1" ]] || die "axond failed to respond to axon ping (see $logs_dir/axond.log)"
+  [[ "$daemon_ready" == "1" ]] || die "axon daemon failed to respond to axon ping (see $logs_dir/axon-daemon.log)"
 
   local sock_mode
   sock_mode="$(stat -c '%a' "$sock_path")"
-  [[ "$sock_mode" == "600" ]] || die "axond socket mode is $sock_mode, expected 600 ($sock_path)"
+  [[ "$sock_mode" == "600" ]] || die "axon daemon socket mode is $sock_mode, expected 600 ($sock_path)"
 
   cat >"$run_dir/state.env" <<EOF
 RUN_ID="$run_id"
@@ -1048,7 +1043,6 @@ ATSPI_PID="$NATIVE_ATSPI_PID"
 BROADWAY_PID="$NATIVE_BROADWAY_PID"
 GTK_PID="$NATIVE_GTK_PID"
 AXON_BIN="$REPO_ROOT/dist/axon"
-AXOND_BIN="$REPO_ROOT/dist/axond"
 CLEANED_UP="0"
 EOF
   printf '%s\n' "$run_id" >"$CACHE_BASE/LATEST_RUN_ID"
@@ -1130,7 +1124,7 @@ EOF
 RUN_ID=$run_id
 STATUS=PASS
 CHECKS=6/6 PASS
-  1. Unified Targets: PASS (@tab:1 Axon Verification Workbench + @win:1 Axon Native Verification Fixture on 1 axond, socket mode $sock_mode)
+  1. Unified Targets: PASS (@tab:1 Axon Verification Workbench + @win:1 Axon Native Verification Fixture on 1 axon daemon, socket mode $sock_mode)
   2. Native Snapshot: PASS (snap @win:1 -> $note_input, $apply_btn, $remove_btn, Status: ready)
   3. Batched Native Do: PASS (fill+click+wait 3/3 -> Applied: hello native Merkle delta)
   4. Live stale_gone: PASS (click $remove_btn then click $apply_btn -> stale_gone)

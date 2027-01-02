@@ -6,7 +6,7 @@ Playwright and traditional GUI drivers were built for human-authored test script
 
 `axon` rebuilds browser and desktop automation from first principles for agents:
 
-- **Two-binary architecture:** a microscopic native CLI (`axon`, `<1 ms` startup) talking over a local Unix socket (`0600`) to a persistent Blood daemon (`axond`, ~5–15 MB RSS) attached to your warm browser/desktop. `axon` auto-spawns `axond` detached on demand if it isn't already running (disable with `--no-spawn` or `AXON_NO_SPAWN=1`).
+- **Single-binary architecture:** one ~1.1 MB native Blood binary (`axon`) combining a `<1 ms` CLI fast path with a built-in persistent daemon (`axon daemon`, ~5–15 MB RSS) over a `0600` Unix socket. Normal CLI commands never initialize CDP, D-Bus, or daemon state; if the daemon isn't running, `axon` automatically self-spawns `axon daemon` detached on demand (disable with `--no-spawn` or `AXON_NO_SPAWN=1`).
 - **Cache-resident SoA snapshots + Merkle diffing:** every page/window snapshot lives in flat Structure-of-Arrays columns with a single contiguous UTF-8 string slab and bottom-up 64-bit Merkle hashes. Diffing two 5,000-node trees skips unchanged subtrees in O(1).
 - **Delta-first, token-budgeted output:** actions wait for event-driven quiescence and return only `+ / - / ~` changes plus passive console/network errors—never the whole page again.
 - **Triple-guarded `@refs`:** every `@b1`/`@i2` handle binds to `(gen, backend_id, structural fingerprint)` so shifted list rows fail fast instead of clicking the wrong button.
@@ -15,10 +15,11 @@ Playwright and traditional GUI drivers were built for human-authored test script
 
 ## CLI Commands
 
-Global options: `--socket <path>` (or `--sock <path>`, env `AXON_SOCKET` / `AXON_SOCK`), `--no-spawn` (env `AXON_NO_SPAWN=1`).
+Global options: `--socket <path>` (or `--sock <path>`, env `AXON_SOCKET` / `AXON_SOCK`), `--cdp-port <port>` (env `AXON_CDP_PORT`), `--cdp-host <host>` (env `AXON_CDP_HOST`), `--no-spawn` (env `AXON_NO_SPAWN=1`).
 
 ```sh
-axon ping                                                                       # verify axond liveness + CDP port
+axon daemon [--socket <path>] [--cdp-port 9222] [--cdp-host 127.0.0.1]          # run persistent daemon (or let any command auto-start it)
+axon ping                                                                       # verify daemon liveness + CDP port
 axon targets                                                                    # list warm browser tabs (@tab:N) + Linux desktop windows (@win:N)
 axon snap @tab:1 [--budget 800] [--collapse-nav] [--focus @ref] [--range 0:20] # pruned semantic outline + @refs
 axon snap @win:1 [--budget 800]                                                 # pruned semantic outline for a Linux native desktop window
@@ -27,7 +28,7 @@ axon do @win:1 'fill @i1 "hello"' 'click @b1' 'wait "Saved"'                    
 axon shot @tab:1 [--out page.png] [--full-page] [--focus @ref]                  # capture PNG screenshot
 axon eval @tab:1 "document.title"                                               # evaluate JS in target
 axon watch @tab:1 [--timeout 5000] [--filter <pattern>]                         # watch passive events/deltas
-axon shutdown                                                                   # stop axond cleanly (never auto-spawns)
+axon shutdown                                                                   # stop daemon cleanly (never auto-spawns)
 ```
 
 ## Workspace layout
@@ -37,8 +38,7 @@ axon shutdown                                                                   
 | `pkg/core` | SoA snapshot arena, Merkle tree diff, guarded refs, priority token pruner, batch DSL, settle state machine, shared IPC codecs, unified `Driver` service | `caps: []` (100% pure Blood) |
 | `pkg/cdp` | Pure Blood CDP wire protocol (pipe + multiplexed WebSocket) and 1-RTT isolated-world collector | `.Net`, `.Process`, `.Clock`, `.Random`, `.Scheduler` |
 | `pkg/native` | Pure Blood Linux AT-SPI2 / D-Bus driver for native desktop windows (`@win:N`; macOS AX planned) | `.Net`, `.Clock`, `.Env`, `.Scheduler` |
-| `apps/axond` | Persistent daemon managing warm sessions, snapshot generations, and Unix socket IPC | Host |
-| `apps/axon` | Minimal native CLI client talking to `axond` (with detached auto-spawn) | Minimal socket/stdio/proc |
+| `apps/axon` | Single native binary: `<1 ms` CLI client (with detached self-spawn) + built-in `axon daemon` (`0600` Unix socket, warm sessions, snapshot generations) | Host |
 | `skill/SKILL.md` | Agent skill teaching the `axon` workflow | — |
 
 ## Quick check & build
@@ -49,8 +49,7 @@ blood load .
 blood check
 blood lint
 blood test
-blood build axon.cli.main -o dist/axon
-blood build axon.daemon.main -o dist/axond
+blood build axon.main -o dist/axon
 ```
 
 ## End-to-end verification (`verify-axon`)

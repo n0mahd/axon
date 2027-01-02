@@ -6,7 +6,7 @@
 2. **SoA + flat slab discipline:** Snapshot trees live in contiguous columnar `Vec`s with integer node indices (`u32`, `NONE = 0xFFFF_FFFF`) and a single contiguous UTF-8 byte slab. Avoid pointer-heavy recursive AST allocations on the hot path.
 3. **Token-minimal output:** Never emit verbose JSON when the compact indented outline or `+ / - / ~` delta suffices. Keep `--budget` respected cleanly in document order.
 4. **Fail fast with diagnostics:** Stale refs, occluded elements, missing iframes, and quiescence timeouts must return actionable one-line errors rather than hanging.
-5. **CLI stays thin:** `apps/axon` must never pull in CDP, browser, or image libraries—only arg parsing and Unix socket streaming to `axond`.
+5. **Single binary + thin CLI fast path:** `apps/axon` builds one `axon` binary with an isolated `daemon` module (`apps/axon/src/daemon.blood`) for `axon daemon`. Normal CLI commands (`ping`, `targets`, `snap`, `do`, `shot`, `eval`, `watch`, `shutdown`) must never initialize CDP, D-Bus, or daemon state, and `apps/axon` must never pull in image libraries.
 
 ## Blood Toolchain Commands
 
@@ -16,6 +16,5 @@ blood load .          # bind checkout once
 blood test            # fast incremental tests
 blood check           # full type + ownership check
 blood lint            # static checks
-blood build axon.cli.main -o dist/axon
-blood build axon.daemon.main -o dist/axond
+blood build axon.main -o dist/axon
 ```

@@ -1,6 +1,6 @@
 # axon verification map
 
-This directory is the maintained source for verifying the user-facing behavior of `axon` (CLI, `axond` daemon, CDP browser driver, and Linux AT-SPI2 native desktop driver). Read this index before driving the app, then follow the matching feature file as the recipe.
+This directory is the maintained source for verifying the user-facing behavior of `axon` (single-binary CLI + built-in `axon daemon`, CDP browser driver, and Linux AT-SPI2 native desktop driver). Read this index before driving the app, then follow the matching feature file as the recipe.
 
 ## Baseline preconditions
 
@@ -16,7 +16,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 - Start every recipe from the baseline `Axon Verification Workbench` page unless its preconditions say otherwise.
 - Always obtain fresh `@refs` (`@b1`, `@i1`, `@s1`, etc.) from `axon snap @tab:1` rather than hardcoding ref numbers across DOM changes.
 - Run all `axon` CLI commands through `verify-axon.sh cli [--label <name>] -- <axon args...>` so command, stdout, stderr, and exit code are appended to `$EVIDENCE_DIR/transcript.log`.
-- Capture visual proof with `axon shot @tab:1 --out "$EVIDENCE_DIR/<name>.png"` (or `verify-axon.sh capture-cdp-shot <name.png>` when bypassing `axond`).
+- Capture visual proof with `axon shot @tab:1 --out "$EVIDENCE_DIR/<name>.png"` (or `verify-axon.sh capture-cdp-shot <name.png>` when bypassing `axon daemon`).
 - Run `verify-axon.sh cleanup` after every run (pass or fail). Cleanup kills only recorded PIDs and preserves `$EVIDENCE_DIR/`.
 
 ## Proof and skip reporting

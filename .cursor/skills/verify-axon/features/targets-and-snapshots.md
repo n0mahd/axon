@@ -4,7 +4,7 @@ Targets and snapshots let an agent check daemon liveness, discover warm browser 
 
 ## Sub-features
 
-- `daemon-ping` confirms `axond` is reachable over its `0600` Unix socket and bound to the expected CDP port.
+- `daemon-ping` confirms `axon daemon` is reachable over its `0600` Unix socket and bound to the expected CDP port.
 - `targets-list` enumerates open browser page targets with `@tab:N`, title, and URL.
 - `snap-default` captures the semantic outline of `@tab:1` with guarded `@refs` (`@bN`, `@iN`, `@aN`, `@sN`, `@cN`).
 - `snap-budget-collapse` honors `--budget <N>` and `--collapse-nav` to compress navigation chrome and large lists in document order.
@@ -26,7 +26,7 @@ Preconditions:
 - `.cursor/skills/verify-axon/scripts/verify-axon.sh doctor` exits `0` with all 8 checks passing.
 - Headless Chromium is loaded on `Axon Verification Workbench` at `@tab:1`.
 
-- **Ping daemon.** Check daemon liveness and CDP binding. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label ping -- ping`. Exit code `0` and stdout prints `pong axond/0.1.0 cdp=127.0.0.1:<CDP_PORT> sessions=<N>`.
+- **Ping daemon.** Check daemon liveness and CDP binding. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label ping -- ping`. Exit code `0` and stdout prints `pong axon/0.1.0 cdp=127.0.0.1:<CDP_PORT> sessions=<N>`.
 - **Discover targets.** List warm browser tabs. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label targets -- targets`. Exit code `0` and stdout lists `@tab:1 "Axon Verification Workbench" http://127.0.0.1:<FIXTURE_PORT>/`.
 - **Default snapshot.** Capture the page outline. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label snap-default -- snap @tab:1`. Exit code `0` and stdout contains the page title, `Environment Name` input `@ref`, `Access Scope` select `@ref`, `Create Token` button `@ref`, and `Catalog Items` entries.
 - **Budgeted and collapsed snapshot.** Compress navigation and cap tokens. Run `.cursor/skills/verify-axon/scripts/verify-axon.sh cli --label snap-budget -- snap @tab:1 --budget 300 --collapse-nav`. Exit code `0`, output is shorter than `snap-default`, navigation links collapse to `[5 controls, snap @n1]`, and the 60-item catalog truncates cleanly with `... +N more`.
